@@ -53,3 +53,35 @@ def test_upgrade_preserves_messages_and_backfills_all_existing_folders(tmp_path,
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT id FROM messages").fetchall() == [(42,)]
         assert db.execute("SELECT sync_enabled FROM folders").fetchall() == [(1,), (1,)]
+
+
+def test_incremental_upgrade_preserves_baseline_ids_and_prevents_id_reuse(tmp_path, monkeypatch):
+    database = tmp_path / "incremental.db"
+    monkeypatch.setattr(
+        config,
+        "get_settings",
+        lambda: SimpleNamespace(database_url=f"sqlite+aiosqlite:///{database}"),
+    )
+    backend = Path(__file__).resolve().parents[1]
+    alembic = Config(str(backend / "alembic.ini"))
+    alembic.set_main_option("script_location", str(backend / "alembic"))
+    command.upgrade(alembic, "0005")
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO accounts (id, name, protocol) VALUES (1, 'Example', 'imap_basic')")
+        db.execute("""INSERT INTO folders (id, account_id, imap_path, is_inbox,
+                   history_complete, last_uidvalidity, last_seen_uid)
+                   VALUES (1, 1, 'INBOX', 1, 1, 99, 900)""")
+        db.execute("""INSERT INTO messages (id, account_id, folder_id, uid, uidvalidity,
+                   subject, notification_eligible) VALUES (700, 1, 1, 900, 99, 'Kept', 1)""")
+    command.upgrade(alembic, "head")
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT id, subject, notification_eligible FROM messages").fetchall() == [
+            (700, "Kept", 1)
+        ]
+        assert db.execute("SELECT notification_uid FROM folders").fetchone() == (900,)
+        indexes = {row[1] for row in db.execute("PRAGMA index_list(messages)")}
+        assert {"idx_messages_folder_uid", "idx_messages_folder_date_id"} <= indexes
+        db.execute("DELETE FROM messages")
+        db.execute("""INSERT INTO messages (account_id, folder_id, uid, uidvalidity)
+                   VALUES (1, 1, 1, 100)""")
+        assert db.execute("SELECT id FROM messages").fetchone()[0] > 700

@@ -2,6 +2,7 @@ import enum
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     ForeignKey,
     Index,
@@ -14,7 +15,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.crypto import EncryptedString
 from app.db.session import Base
-from app.db.types import UTCDateTime
+from app.db.types import ModSequence, UTCDateTime
 
 
 class Protocol(str, enum.Enum):
@@ -97,6 +98,15 @@ class Folder(Base):
     last_uidvalidity: Mapped[int | None] = mapped_column(Integer)
     last_seen_uid: Mapped[int] = mapped_column(Integer, default=0)
     last_synced_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    # Server state and the live cursor are independent of sparse, on-demand history.
+    last_uidnext: Mapped[int | None] = mapped_column(BigInteger)
+    highest_modseq: Mapped[int | None] = mapped_column(ModSequence)
+    notification_uid: Mapped[int | None] = mapped_column(BigInteger)
+    total_messages: Mapped[int | None] = mapped_column(Integer)
+    last_sync_count: Mapped[int | None] = mapped_column(Integer)
+    unread_messages: Mapped[int | None] = mapped_column(Integer)
+    last_reconciled_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    reconcile_after_uid: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
 
     account: Mapped["Account"] = relationship(back_populates="folders")
     messages: Mapped[list["Message"]] = relationship(
@@ -113,6 +123,9 @@ class Message(Base):
         Index("idx_messages_date_sent", "date_sent"),
         Index("idx_messages_account_folder_uid", "account_id", "folder_id", "uid"),
         Index("idx_messages_folder_is_seen", "folder_id", "is_seen"),
+        Index("idx_messages_folder_uid", "folder_id", "uid"),
+        Index("idx_messages_folder_date_id", "folder_id", "date_sent", "id"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

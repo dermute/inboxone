@@ -32,6 +32,7 @@ class FetchedHeader:
 
 def connect_basic(host: str, port: int, use_tls: bool, username: str, password: str) -> IMAPClient:
     client = IMAPClient(host, port=port, ssl=use_tls, timeout=30)
+    client.normalise_times = False
     client.login(username, password)
     return client
 
@@ -40,6 +41,7 @@ def connect_oauth2(
     host: str, port: int, use_tls: bool, username: str, access_token: str
 ) -> IMAPClient:
     client = IMAPClient(host, port=port, ssl=use_tls, timeout=30)
+    client.normalise_times = False
     client.oauth2_login(username, access_token)
     return client
 
@@ -65,8 +67,11 @@ def list_uids(client: IMAPClient, path: str) -> list[int]:
     return sorted(client.search(["ALL"]))
 
 
-def fetch_headers(client: IMAPClient, path: str, uids: list[int]) -> list[FetchedHeader]:
-    client.select_folder(path, readonly=True)
+def fetch_headers(
+    client: IMAPClient, path: str, uids: list[int], *, selected: bool = False
+) -> list[FetchedHeader]:
+    if not selected:
+        client.select_folder(path, readonly=True)
     response = client.fetch(uids, HEADER_FETCH_ITEMS)
     return [
         FetchedHeader(
@@ -80,10 +85,13 @@ def fetch_headers(client: IMAPClient, path: str, uids: list[int]) -> list[Fetche
     ]
 
 
-def fetch_flags(client: IMAPClient, path: str, uids: list[int]) -> dict[int, tuple]:
+def fetch_flags(
+    client: IMAPClient, path: str, uids: list[int], *, selected: bool = False
+) -> dict[int, tuple]:
     if not uids:
         return {}
-    client.select_folder(path, readonly=True)
+    if not selected:
+        client.select_folder(path, readonly=True)
     response = client.fetch(uids, ["FLAGS"])
     return {uid: data.get(b"FLAGS", ()) for uid, data in response.items()}
 
@@ -135,8 +143,11 @@ def move_to_trash(client: IMAPClient, source_path: str, uid: int, trash_path: st
     client.expunge()
 
 
-def fetch_full_message(client: IMAPClient, path: str, uid: int, mark_seen: bool = True) -> bytes:
-    client.select_folder(path, readonly=not mark_seen)
+def fetch_full_message(
+    client: IMAPClient, path: str, uid: int, mark_seen: bool = True, *, selected: bool = False
+) -> bytes:
+    if not selected:
+        client.select_folder(path, readonly=not mark_seen)
     item = "BODY[]" if mark_seen else "BODY.PEEK[]"
     response = client.fetch([uid], [item])
     data = response.get(uid, {})

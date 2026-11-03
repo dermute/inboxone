@@ -1,5 +1,6 @@
-"""Folder discovery, resumable full-history sync, and inbox API integration."""
+"""Sparse folder synchronization and inbox API integration."""
 
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,11 +12,11 @@ from fastapi import FastAPI
 from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.api import routes_accounts, routes_messages
+from app.api import routes_accounts, routes_mailbox_queries, routes_messages, routes_sync
 from app.core.security import require_session
 from app.db.models import Account, Folder, Message
 from app.db.session import Base, get_db
-from app.services import imap_client
+from app.services import imap_client, mailbox_queries
 from app.sync import worker
 
 
@@ -29,6 +30,9 @@ class Mailbox:
         self.header_batches = []
         self.marked = []
         self.list_error = False
+        self.selects = []
+        self.searches = []
+        self.fetches = []
 
     def list_folders(self):
         if self.list_error:
@@ -39,13 +43,60 @@ class Mailbox:
         if path == self.failed_folder:
             raise RuntimeError("Folder unavailable")
         self.selected = path
-        return {b"UIDVALIDITY": self.validity}
+        self.selects.append(path)
+        return {
+            b"UIDVALIDITY": self.validity,
+            b"UIDNEXT": max(self.folders[path], default=0) + 1,
+            b"EXISTS": len(self.folders[path]),
+        }
 
-    def search(self, criteria):
-        assert criteria == ["ALL"]
-        return list(self.folders[self.selected])
+    def folder_status(self, path, items=None):
+        return {
+            b"UIDVALIDITY": self.validity,
+            b"UIDNEXT": max(self.folders[path], default=0) + 1,
+            b"MESSAGES": len(self.folders[path]),
+            b"UNSEEN": sum(b"\\Seen" not in flags for flags in self.folders[path].values()),
+        }
+
+    def search(self, criteria, charset=None):
+        self.searches.append((self.selected, criteria))
+
+        def matches(uid, tokens):
+            def term(index):
+                token = tokens[index]
+                if isinstance(token, list):
+                    return matches(uid, token), index + 1
+                if token in ("ALL", "UNSEEN"):
+                    return token == "ALL" or b"\\Seen" not in self.folders[self.selected][
+                        uid
+                    ], index + 1
+                if token == "OR":
+                    left, index = term(index + 1)
+                    right, index = term(index)
+                    return left or right, index
+                if token == "UID":
+                    low, high = tokens[index + 1].split(":")
+                    return int(low) <= uid <= (
+                        max(self.folders[self.selected], default=0) if high == "*" else int(high)
+                    ), index + 2
+                value = {
+                    "SUBJECT": f"Mail {uid}",
+                    "FROM": "sender@example.com",
+                    "TO": "",
+                    "CC": "",
+                }[token]
+                return tokens[index + 1].lower() in value.lower(), index + 2
+
+            index, result = 0, True
+            while index < len(tokens):
+                matched, index = term(index)
+                result = result and matched
+            return result
+
+        return [uid for uid in self.folders[self.selected] if matches(uid, criteria)]
 
     def fetch(self, uids, items):
+        self.fetches.append((self.selected, list(uids), items))
         if items == imap_client.HEADER_FETCH_ITEMS:
             self.header_batches.append(list(uids))
             if len(self.header_batches) == self.fail_header_batch:
@@ -96,8 +147,12 @@ async def mail(monkeypatch, tmp_path):
     connect = AsyncMock(return_value=mailbox)
     monkeypatch.setattr(worker, "async_session_factory", factory)
     monkeypatch.setattr(worker, "_account_locks", {})
+    monkeypatch.setattr(worker, "_sync_semaphore", asyncio.Semaphore(5))
+    monkeypatch.setattr(mailbox_queries, "_foreground", asyncio.Semaphore(3))
     monkeypatch.setattr(worker, "open_imap_connection", connect)
     monkeypatch.setattr(routes_messages, "open_imap_connection", connect)
+    monkeypatch.setattr(mailbox_queries, "open_imap_connection", connect)
+    monkeypatch.setattr(mailbox_queries, "async_session_factory", factory)
 
     async def session():
         async with factory() as db:
@@ -106,6 +161,8 @@ async def mail(monkeypatch, tmp_path):
     app = FastAPI()
     app.include_router(routes_accounts.router)
     app.include_router(routes_messages.router)
+    app.include_router(routes_mailbox_queries.router)
+    app.include_router(routes_sync.router)
     app.dependency_overrides[get_db] = session
     app.dependency_overrides[require_session] = lambda: None
     async with httpx.AsyncClient(
@@ -117,6 +174,7 @@ async def mail(monkeypatch, tmp_path):
             mailbox=mailbox,
             account_id=account_id,
         )
+    await mailbox_queries.stop()
     await engine.dispose()
 
 
@@ -177,7 +235,7 @@ async def test_discovers_all_selectable_folders_and_preserves_inbox_choices(mail
 
 
 @pytest.mark.asyncio
-async def test_full_history_resumes_without_duplicates_and_preserves_existing_ids(mail):
+async def test_recent_bootstrap_retries_preserves_ids_and_does_not_skip_live_mail(mail):
     mail.mailbox.folders = {"INBOX": {uid: () for uid in range(1, 652)}}
     async with mail.factory() as db:
         folder = Folder(
@@ -193,16 +251,20 @@ async def test_full_history_resumes_without_duplicates_and_preserves_existing_id
         db.add(old)
         await db.commit()
         old_id = old.id
-    mail.mailbox.fail_header_batch = 2
+    mail.mailbox.fail_header_batch = 1
     await worker.sync_account(mail.account_id)
     async with mail.factory() as db:
         folder = await db.scalar(select(Folder))
-        assert folder.last_seen_uid == 200
+        assert folder.last_seen_uid == 0
         assert folder.history_complete is False
-        assert await db.scalar(select(func.count(Message.id))) == 201
+        assert await db.scalar(select(func.count(Message.id))) == 1
     await worker.sync_account(mail.account_id)
     async with mail.factory() as db:
-        assert await db.scalar(select(func.count(Message.id))) == 651
+        folder = await db.scalar(select(Folder))
+        assert folder.last_seen_uid == 651
+        assert folder.notification_uid == 651
+        assert folder.history_complete is False
+        assert await db.scalar(select(func.count(Message.id))) == 200
         assert (await db.get(Message, old_id)).uid == 600
         assert (
             await db.scalar(
@@ -211,6 +273,7 @@ async def test_full_history_resumes_without_duplicates_and_preserves_existing_id
             == 0
         )
     assert max(map(len, mail.mailbox.header_batches)) == 200
+    assert mail.mailbox.header_batches[-1][0] == 452
     # New arrivals are eligible, historical imports never become notifications.
     mail.mailbox.folders["INBOX"][652] = ()
     await worker.sync_account(mail.account_id)
@@ -222,13 +285,13 @@ async def test_full_history_resumes_without_duplicates_and_preserves_existing_id
 async def test_reconciles_old_flags_expunges_and_uidvalidity(mail):
     mail.mailbox.folders = {"INBOX": {uid: () for uid in range(1, 452)}}
     await worker.sync_account(mail.account_id)
-    mail.mailbox.folders["INBOX"][1] = (b"\\Seen", b"\\Flagged", b"\\Answered")
-    del mail.mailbox.folders["INBOX"][2]
+    mail.mailbox.folders["INBOX"][252] = (b"\\Seen", b"\\Flagged", b"\\Answered")
+    del mail.mailbox.folders["INBOX"][253]
     await worker.sync_account(mail.account_id)
     async with mail.factory() as db:
-        message = await db.scalar(select(Message).where(Message.uid == 1))
+        message = await db.scalar(select(Message).where(Message.uid == 252))
         assert message.is_seen and message.is_flagged and message.is_answered
-        assert await db.scalar(select(Message).where(Message.uid == 2)) is None
+        assert await db.scalar(select(Message).where(Message.uid == 253)) is None
     mail.mailbox.validity = 2
     mail.mailbox.folders = {"INBOX": {1: ()}}
     await worker.sync_account(mail.account_id)

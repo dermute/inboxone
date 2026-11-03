@@ -12,6 +12,12 @@ export default function MessageList({
   onLoadMore,
   hasMore,
   isLoading,
+  checking,
+  progress,
+  warning,
+  allFolders,
+  onAllFoldersChange,
+  hasUnread,
   searchQuery,
   onSearchQueryChange,
   unreadOnly,
@@ -28,6 +34,12 @@ export default function MessageList({
   onLoadMore: () => void;
   hasMore: boolean;
   isLoading: boolean;
+  checking: boolean;
+  progress: string | null;
+  warning: string | null;
+  allFolders: boolean;
+  onAllFoldersChange: (value: boolean) => void;
+  hasUnread: boolean;
   searchQuery: string;
   onSearchQueryChange: (query: string) => void;
   unreadOnly: boolean;
@@ -45,15 +57,14 @@ export default function MessageList({
     if (!el) return;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries[0].isIntersecting && hasMore) onLoadMore();
+        if (entries[0].isIntersecting && hasMore && !checking) onLoadMore();
       },
       { rootMargin: "200px" }
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [hasMore, onLoadMore]);
+  }, [hasMore, onLoadMore, checking]);
 
-  const hasUnread = messages.some((m) => !m.is_seen);
   // Roving tabindex: the selected row (or the first row) is the single tab stop.
   const tabbableId = messages.some((m) => m.id === selectedId) ? selectedId : messages[0]?.id;
 
@@ -129,6 +140,14 @@ export default function MessageList({
           Mark all as read
         </button>
       </div>
+      {searchQuery && <label className="flex items-center gap-2 px-4 py-2 text-xs text-gray-600 dark:text-gray-300">
+        <input type="checkbox" checked={allFolders} onChange={(event) => onAllFoldersChange(event.target.checked)} />
+        Search all folders
+      </label>}
+      {checking && <div role="status" className="px-4 py-1 text-xs text-gray-600 dark:text-gray-300">
+        {searchQuery ? "Searching mail…" : "Checking for messages…"}{progress && ` ${progress}`}
+      </div>}
+      {warning && <p role="alert" className="px-4 py-2 text-xs text-amber-700 dark:text-amber-300">{warning}</p>}
       {isLoading ? (
         <div
           aria-label="Loading messages"
@@ -148,7 +167,7 @@ export default function MessageList({
         </div>
       ) : messages.length === 0 ? (
         <div className="flex flex-1 items-center justify-center px-8 text-center text-sm text-gray-600 dark:text-gray-300">
-          {searchQuery || unreadOnly
+          {checking ? "Loading messages…" : searchQuery || unreadOnly
             ? "No messages match these filters."
             : "No messages yet - accounts sync automatically in the background."}
         </div>

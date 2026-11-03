@@ -72,6 +72,9 @@ def schedule_account_sync(account_id: int, interval_seconds: int | None = None) 
 
 
 def unschedule_account_sync(account_id: int) -> None:
+    from app.services.mailbox_queries import cancel_account
+
+    cancel_account(account_id)
     for folder_id, aid in list(_accounts.items()):
         if aid == account_id:
             _stop_folder(folder_id)
@@ -204,9 +207,13 @@ async def _tick() -> None:
         )
         folders = (
             await db.execute(
-                select(Folder.id, Folder.account_id, Folder.imap_path, Folder.is_inbox).where(
-                    Folder.account_id.in_(active)
-                )
+                select(
+                    Folder.id,
+                    Folder.account_id,
+                    Folder.imap_path,
+                    Folder.is_inbox,
+                    Folder.last_synced_at,
+                ).where(Folder.account_id.in_(active))
             )
         ).all()
     folder_ids = {f.id for f in folders}
@@ -232,13 +239,18 @@ async def _tick() -> None:
     current = time.monotonic()
     for account_id in active:
         if account_id not in _last_full:
-            requests.request_sync(account_id)
+            scope = {f.id for f in folders if f.account_id == account_id and f.is_inbox}
+            requests.request_sync(account_id, scope, True)
             _last_full[account_id] = current
             for folder in folders:
                 if folder.account_id == account_id and folder.is_inbox:
                     _last_inbox[folder.id] = current
         elif current - _last_full[account_id] >= interval:
-            scope = {f.id for f in folders if f.account_id == account_id and not f.is_inbox}
+            scope = {
+                f.id
+                for f in folders
+                if f.account_id == account_id and not f.is_inbox and f.last_synced_at is not None
+            }
             requests.request_sync(account_id, scope, True)
             _last_full[account_id] = current
         for folder in folders:

@@ -64,7 +64,7 @@ def synced(account_id: int, folder_id: int) -> None:
     )
     if watchers[folder_id].get("state") == "reconciling":
         watchers[folder_id]["state"] = "connected"
-    publish("folder", account_id=account_id, folder_id=folder_id)
+    publish("connection", account_id=account_id, folder_id=folder_id)
 
 
 def sync_failed(account_id: int, folder_id: int | None, exc: Exception) -> None:

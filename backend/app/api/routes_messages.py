@@ -7,7 +7,7 @@ import logging
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -24,8 +24,9 @@ from app.schemas.message import (
     MessageOut,
     ReplyRequest,
 )
-from app.services import graph_client, imap_client, mail_parser, outgoing_mail
+from app.services import graph_client, imap_client, imap_sync, mail_parser, outgoing_mail
 from app.services.account_connection import get_graph_token, open_imap_connection
+from app.sync import live, worker
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +66,7 @@ async def list_messages(
     if notifications_only:
         query = query.where(
             Message.notification_eligible.is_(True),
-            Message.folder.has(and_(Folder.history_complete.is_(True), Folder.is_inbox.is_(True))),
+            Message.folder.has(Folder.is_inbox.is_(True)),
         )
     if unread_only:
         query = query.where(Message.is_seen.is_(False))
@@ -130,57 +131,64 @@ async def mark_all_read(
     folder_id: int | None = None,
 ) -> dict:
     query = (
-        select(Message)
-        .where(Message.is_seen.is_(False))
-        .options(selectinload(Message.account), selectinload(Message.folder))
+        select(Folder)
+        .join(Account)
+        .where(Account.is_active.is_(True))
+        .options(selectinload(Folder.account))
     )
     if account_id is not None:
-        query = query.where(Message.account_id == account_id)
-    if folder_id is not None:
-        query = query.where(Message.folder_id == folder_id)
-    else:
-        query = query.join(Folder).where(Folder.is_inbox.is_(True))
-    result = await db.execute(query)
-    messages = list(result.scalars().all())
-
-    by_account: dict[int, list[Message]] = {}
-    for m in messages:
-        by_account.setdefault(m.account_id, []).append(m)
-
-    updated = 0
-    for account_messages in by_account.values():
-        account = account_messages[0].account
-        by_folder: dict[str, list[Message]] = {}
-        for m in account_messages:
-            by_folder.setdefault(m.folder.imap_path, []).append(m)
-
-        with activity.track(
-            f"Updating read status for {account.name}…", kind="flags", account_id=account.id
-        ):
-            try:
-                client = await open_imap_connection(db, account)
-            except Exception:
-                logger.exception(
-                    "Failed to connect to %s while marking messages read", account.name
-                )
-                continue
-            try:
-                for path, folder_messages in by_folder.items():
-                    uids = [m.uid for m in folder_messages]
-                    for offset in range(0, len(uids), 200):
-                        await asyncio.to_thread(
-                            imap_client.mark_seen, client, path, uids[offset : offset + 200]
-                        )
-                    for m in folder_messages:
-                        m.is_seen = True
-                        updated += 1
-            except Exception:
-                logger.exception("Failed to mark all messages read for %s", account.name)
-            finally:
-                await asyncio.to_thread(client.logout)
-
+        query = query.where(Folder.account_id == account_id)
+    query = (
+        query.where(Folder.id == folder_id)
+        if folder_id is not None
+        else query.where(Folder.is_inbox.is_(True))
+    )
+    by_account: dict[int, list[Folder]] = {}
+    for folder in (await db.scalars(query)).all():
+        by_account.setdefault(folder.account_id, []).append(folder)
     await db.commit()
-    return {"updated": updated}
+    updated, failed = 0, []
+    for aid, targets in by_account.items():
+        client = None
+        async with worker._account_locks.setdefault(aid, asyncio.Lock()):
+            with activity.track("Marking messages as read…", kind="flags", account_id=aid):
+                try:
+                    client = await open_imap_connection(db, targets[0].account)
+                    for folder in targets:
+                        try:
+                            info = await asyncio.to_thread(
+                                client.select_folder, folder.imap_path, readonly=False
+                            )
+                            await worker.reset_validity(db, folder, info[b"UIDVALIDITY"])
+                            uids = list(await asyncio.to_thread(client.search, ["UNSEEN"]))
+                            for offset in range(0, len(uids), 500):
+                                await asyncio.to_thread(
+                                    client.add_flags, uids[offset : offset + 500], [b"\\Seen"]
+                                )
+                            await db.execute(
+                                update(Message)
+                                .where(Message.folder_id == folder.id)
+                                .values(is_seen=True)
+                            )
+                            folder.unread_messages = 0
+                            updated += len(uids)
+                            await db.commit()
+                            live.publish(
+                                "folder", account_id=aid, folder_id=folder.id, flags_only=True
+                            )
+                        except Exception:
+                            logger.exception("Bulk read failed for folder %s", folder.id)
+                            failed.append(folder.id)
+                            await db.rollback()
+                            for target in targets:
+                                await db.refresh(target)
+                except Exception:
+                    logger.exception("Bulk read connection failed for account %s", aid)
+                    failed.extend(folder.id for folder in targets if folder.id not in failed)
+                finally:
+                    if client is not None:
+                        await asyncio.to_thread(client.logout)
+    return {"updated": updated, **({"failed_folders": failed} if failed else {})}
 
 
 async def _fetch_raw(
@@ -202,9 +210,10 @@ async def _fetch_raw(
         client = None
         try:
             client = await open_imap_connection(db, account)
-            validity = await asyncio.to_thread(
-                imap_client.select_folder_uidvalidity, client, message.folder.imap_path
+            info = await asyncio.to_thread(
+                client.select_folder, message.folder.imap_path, readonly=not mark_seen
             )
+            validity = info[b"UIDVALIDITY"]
             if validity != message.uidvalidity:
                 raise HTTPException(
                     status_code=404, detail="Message no longer exists on the mail server"
@@ -215,7 +224,13 @@ async def _fetch_raw(
                 message.folder.imap_path,
                 message.uid,
                 mark_seen,
+                selected=True,
             )
+            if mark_seen:
+                status = await asyncio.to_thread(
+                    imap_sync.folder_status, client, message.folder.imap_path
+                )
+                worker.apply_status(message.folder, status)
         except imap_client.MessageNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except HTTPException:
@@ -253,6 +268,11 @@ async def get_message(message_id: int, db: DBSession) -> MessageDetail:
 
     if not message.is_seen:
         message.is_seen = True
+        await db.commit()
+        live.publish(
+            "folder", account_id=message.account_id, folder_id=message.folder_id, flags_only=True
+        )
+    elif db.dirty:
         await db.commit()
 
     return MessageDetail(
@@ -307,7 +327,9 @@ async def update_flags(message_id: int, payload: FlagsUpdate, db: DBSession) -> 
         raise HTTPException(status_code=404, detail="Message not found")
 
     def _apply_flags():
-        client.select_folder(message.folder.imap_path, readonly=False)
+        info = client.select_folder(message.folder.imap_path, readonly=False)
+        if info[b"UIDVALIDITY"] != message.uidvalidity:
+            raise HTTPException(404, "Message no longer exists on the mail server")
         if payload.seen is not None:
             (client.add_flags if payload.seen else client.remove_flags)([message.uid], [b"\\Seen"])
         if payload.flagged is not None:
@@ -329,10 +351,17 @@ async def update_flags(message_id: int, payload: FlagsUpdate, db: DBSession) -> 
                 message.is_seen = payload.seen
             if payload.flagged is not None:
                 message.is_flagged = payload.flagged
+            status = await asyncio.to_thread(
+                imap_sync.folder_status, client, message.folder.imap_path
+            )
+            worker.apply_status(message.folder, status)
         finally:
             await asyncio.to_thread(client.logout)
 
     await db.commit()
+    live.publish(
+        "folder", account_id=message.account_id, folder_id=message.folder_id, flags_only=True
+    )
     return MessageOut(
         **{
             k: v
@@ -377,11 +406,24 @@ async def delete_message(message_id: int, db: DBSession) -> dict:
             await asyncio.to_thread(
                 imap_client.move_to_trash, client, message.folder.imap_path, message.uid, trash_path
             )
+            for folder in (
+                await db.scalars(
+                    select(Folder).where(
+                        Folder.account_id == account.id,
+                        Folder.imap_path.in_([message.folder.imap_path, trash_path]),
+                    )
+                )
+            ).all():
+                worker.apply_status(
+                    folder,
+                    await asyncio.to_thread(imap_sync.folder_status, client, folder.imap_path),
+                )
         finally:
             await asyncio.to_thread(client.logout)
 
     await db.execute(delete(Message).where(Message.id == message_id))
     await db.commit()
+    live.publish("folder", account_id=account.id, folder_id=message.folder_id)
     return {"deleted": True}
 
 

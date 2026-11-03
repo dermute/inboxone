@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 
 from pydantic import BaseModel
@@ -27,6 +28,24 @@ class MessageOut(BaseModel):
 class MessageListPage(BaseModel):
     items: list[MessageOut]
     next_cursor: str | None = None
+    query_status: str = "complete"
+    folders_checked: int = 0
+    folders_total: int = 0
+    errors: list[dict] = []
+
+
+def message_out(message) -> MessageOut:
+    return MessageOut(
+        **{
+            key: value
+            for key, value in message.__dict__.items()
+            if key in MessageOut.model_fields and key not in ("to_addrs", "cc_addrs")
+        },
+        account_color=message.account.color,
+        account_name=message.account.name,
+        to_addrs=json.loads(message.to_addrs or "[]"),
+        cc_addrs=json.loads(message.cc_addrs or "[]"),
+    )
 
 
 class AttachmentMeta(BaseModel):

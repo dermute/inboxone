@@ -30,7 +30,7 @@ export default function InboxPage() {
   const setSelectedMessageId = useUiStore((s) => s.setSelectedMessageId);
 
   function selectAccount(id: number | null) {
-    void api.post(`/api/sync/trigger${id === null ? "" : `?account_id=${id}`}`).catch((err) => toast(err instanceof Error ? err.message : "Could not request refresh"));
+    void api.post(`/api/sync/trigger?navigation=true${id === null ? "" : `&account_id=${id}`}`).catch((err) => toast(err instanceof Error ? err.message : "Could not request refresh"));
     setSelectedMessageId(null);
     setSelectedAccountId(id);
     setSelectedFolderId(null);
@@ -38,7 +38,7 @@ export default function InboxPage() {
 
   function selectFolder(accountId: number, folderId: number | null) {
     const folder = accounts?.find((account) => account.id === accountId)?.folders.find((item) => item.id === folderId);
-    void api.post(`/api/sync/trigger?${folderId === null ? `account_id=${accountId}` : `folder_id=${folderId}`}`, undefined,
+    void api.post(`/api/sync/trigger?${folderId === null ? `account_id=${accountId}` : `folder_id=${folderId}`}&navigation=true`, undefined,
       { activity: { label: folder ? `Refreshing ${folder.display_name || folder.imap_path}…` : "Refreshing account…",
         kind: "sync", account_id: accountId, folder_id: folderId } }).catch((err) => toast(err instanceof Error ? err.message : "Could not request refresh"));
     setSelectedMessageId(null);
@@ -49,6 +49,7 @@ export default function InboxPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [unreadOnly, setUnreadOnly] = useState(false);
+  const [allFolders, setAllFolders] = useState(false);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(searchQuery.trim()), 250);
@@ -60,6 +61,7 @@ export default function InboxPage() {
     folderId: selectedFolderId,
     unreadOnly,
     search: debouncedSearch,
+    allFolders: allFolders && debouncedSearch.length > 0,
   });
   const updateFlags = useUpdateFlags();
   const markAllRead = useMarkAllRead();
@@ -69,11 +71,15 @@ export default function InboxPage() {
   const [railOpen, setRailOpen] = useState(false);
 
   const messages = useMemo(
-    () =>
-      (messagesQuery.data?.pages.flatMap((p) => p.items) ?? []).filter(
-        (m) => !pendingDeleteIds.has(m.id)
-      ),
-    [messagesQuery.data, pendingDeleteIds]
+    () => {
+      const seen = new Set<number>();
+      return (messagesQuery.data?.pages.flatMap((p) => p.items) ?? []).filter((message) => {
+        if (pendingDeleteIds.has(message.id) || (unreadOnly && message.is_seen) || seen.has(message.id)) return false;
+        seen.add(message.id);
+        return true;
+      });
+    },
+    [messagesQuery.data, pendingDeleteIds, unreadOnly]
   );
   useEffect(() => {
     if (selectedFolderId !== null && accounts && !accounts.some((account) =>
@@ -117,6 +123,7 @@ export default function InboxPage() {
     deleteTimers.current.delete(id);
     try {
       await deleteMessage.mutateAsync(id);
+      if (useUiStore.getState().selectedMessageId === id) setSelectedMessageId(null);
     } catch (err) {
       toast(err instanceof ApiError ? err.message : "Failed to delete message");
     } finally {
@@ -164,6 +171,14 @@ export default function InboxPage() {
           onLoadMore={() => messagesQuery.fetchNextPage()}
           hasMore={!!messagesQuery.hasNextPage}
           isLoading={messagesQuery.isLoading}
+          checking={messagesQuery.checking}
+          progress={messagesQuery.progress}
+          warning={messagesQuery.warning}
+          allFolders={allFolders}
+          onAllFoldersChange={setAllFolders}
+          hasUnread={(accounts ?? []).filter((account) => selectedAccountId == null || account.id === selectedAccountId)
+            .some((account) => account.folders.some((folder) =>
+              (selectedFolderId != null ? folder.id === selectedFolderId : folder.is_inbox) && folder.unread_count > 0))}
           searchQuery={searchQuery}
           onSearchQueryChange={(query) => {
             setSearchQuery(query);

@@ -3,6 +3,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { receiveActivity, refreshActivity } from "../store/activityStore";
 import { useLiveSync } from "../api/liveSync";
+import { affectsMailQuery, type MailEvent } from "../api/mailEvents";
+import type { Account } from "../api/types";
 
 // Mounted once in the authenticated shell, including Settings and hidden pages.
 export default function LiveUpdates() {
@@ -11,13 +13,43 @@ export default function LiveUpdates() {
     const clientId = globalThis.crypto?.randomUUID?.() ??
       `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     let disposed = false;
-    const invalidate = () => {
-      void cache.invalidateQueries({ queryKey: ["messages"] });
-      void cache.invalidateQueries({ queryKey: ["accounts"] });
-      void cache.invalidateQueries({ queryKey: ["connections"] });
+    let invalidationTimer: number | undefined;
+    let connectionTimer: number | undefined;
+    let changes: MailEvent[] = [];
+    let connectedOnce = false;
+    let initialSnapshot = true;
+    const invalidate = (event: MailEvent = { type: "snapshot" }) => {
+      changes.push(event);
+      if (invalidationTimer !== undefined) return;
+      invalidationTimer = window.setTimeout(() => {
+        const events = changes;
+        changes = [];
+        invalidationTimer = undefined;
+        const accounts = cache.getQueryData<Account[]>(["accounts"]) ?? [];
+        const resets = events.filter((change) => change.reset);
+        if (resets.length) {
+          cache.removeQueries({ predicate: (query) => query.queryKey[0] === "messages" &&
+            query.queryKey[1] === "detail" && resets.some((change) =>
+              (query.state.data as { folder_id?: number } | undefined)?.folder_id === change.folder_id) });
+        }
+        void cache.invalidateQueries({ predicate: (query) =>
+          events.some((change) => !(query.queryKey[0] === "mailbox-query" && change.origin_query &&
+            (query.state.data as { id?: string } | undefined)?.id === change.origin_query) &&
+            affectsMailQuery(query.queryKey, change, accounts)) });
+        void cache.invalidateQueries({ queryKey: ["accounts"] });
+        void cache.invalidateQueries({ queryKey: ["connections"] });
+      }, 250);
     };
-    const refresh = () => {
-      void api.post("/api/sync/trigger").catch(() => {});
+    const connectionsChanged = () => {
+      if (connectionTimer !== undefined) return;
+      connectionTimer = window.setTimeout(() => {
+        connectionTimer = undefined;
+        void cache.invalidateQueries({ queryKey: ["connections"] });
+      }, 250);
+    };
+    const countsChanged = () => {
+      void cache.invalidateQueries({ queryKey: ["accounts"] });
+      connectionsChanged();
     };
     const presence = (refreshStatus = false) => {
       const visible = document.visibilityState === "visible";
@@ -41,7 +73,9 @@ export default function LiveUpdates() {
       connection.onopen = () => {
         if (disposed) return;
         useLiveSync.setState({ connected: true });
-        invalidate();
+        if (connectedOnce) invalidate();
+        else countsChanged();
+        connectedOnce = true;
       };
       connection.onmessage = (event) => {
         if (disposed) return;
@@ -50,10 +84,15 @@ export default function LiveUpdates() {
         if (data.type === "settings" || data.type === "snapshot") {
           void cache.invalidateQueries({ queryKey: ["settings"] });
         }
-        if (data.type === "snapshot" || data.type === "folder" || data.type === "folders") {
-          invalidate();
+        if (data.type === "snapshot" && initialSnapshot) {
+          initialSnapshot = false;
+          countsChanged();
+        } else if (data.type === "snapshot" || data.type === "folder" || data.type === "folders") {
+          invalidate(data);
+        } else if (data.type === "counts") {
+          countsChanged();
         } else if (data.type !== "activity") {
-          void cache.invalidateQueries({ queryKey: ["connections"] });
+          connectionsChanged();
         }
       };
       connection.onerror = () => {
@@ -69,8 +108,7 @@ export default function LiveUpdates() {
     };
     connect();
     presence(true);
-    // Opening the app catches up once; returning to the tab only reports presence.
-    if (document.visibilityState === "visible") refresh();
+    // The selected view loads on demand; the supervisor owns background refreshes.
     const lease = window.setInterval(() => {
       if (document.visibilityState === "visible") presence();
     }, 20_000);
@@ -89,6 +127,8 @@ export default function LiveUpdates() {
       disposed = true;
       stream?.close();
       window.clearTimeout(reconnectTimer);
+      window.clearTimeout(invalidationTimer);
+      window.clearTimeout(connectionTimer);
       useLiveSync.setState({ connected: false });
       window.clearInterval(lease);
       window.clearInterval(fallback);

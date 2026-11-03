@@ -2,20 +2,28 @@
 
 import asyncio
 import logging
+import time
 
 from app.core import activity
 from app.sync import live
-from app.sync.worker import sync_account
+from app.sync.worker import priority_folders, sync_account
 
 running: dict[int, asyncio.Task] = {}
 pending: dict[int, tuple[set[int] | None, bool]] = {}
 retired: set[asyncio.Task] = set()
 pending_activity: dict[int, str] = {}
+pending_since: dict[int, float] = {}
 
 
 def request_sync(
-    account_id: int, folder_ids: set[int] | None = None, discover: bool = True
+    account_id: int,
+    folder_ids: set[int] | None = None,
+    discover: bool = True,
+    *,
+    priority: bool = False,
 ) -> asyncio.Task:
+    if priority and folder_ids:
+        priority_folders.setdefault(account_id, set()).update(folder_ids)
     if account_id in pending:
         previous, discovery = pending[account_id]
         folder_ids = None if previous is None or folder_ids is None else previous | folder_ids
@@ -36,6 +44,7 @@ def request_sync(
             folder_id=metadata["folder_id"],
         )
     pending[account_id] = (folder_ids, discover)
+    pending_since.setdefault(account_id, time.monotonic())
     if account_id not in running:
         running[account_id] = asyncio.create_task(_drain(account_id))
     return running[account_id]
@@ -46,6 +55,14 @@ async def _drain(account_id: int) -> None:
         while account_id in pending:
             folders, discover = pending.pop(account_id)
             activity_id = pending_activity.pop(account_id)
+            wait_ms = 1000 * max(0, time.monotonic() - pending_since.pop(account_id))
+            logging.getLogger(__name__).debug(
+                "Sync account=%s queue_wait_ms=%.1f folders=%s discover=%s",
+                account_id,
+                wait_ms,
+                folders,
+                discover,
+            )
             try:
                 with activity.use(activity_id):
                     await sync_account(account_id, folders, discover)
@@ -62,7 +79,9 @@ async def _drain(account_id: int) -> None:
 
 
 def cancel_account(account_id: int) -> None:
+    priority_folders.pop(account_id, None)
     pending.pop(account_id, None)
+    pending_since.pop(account_id, None)
     if activity_id := pending_activity.pop(account_id, None):
         activity.finish(activity_id)
     if task := running.pop(account_id, None):

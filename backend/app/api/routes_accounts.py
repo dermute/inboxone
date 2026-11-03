@@ -68,6 +68,29 @@ _ACCOUNT_LIST_COLUMNS = (
 )
 
 
+async def _populate_unread_counts(db: AsyncSession, folders: list[Folder]) -> None:
+    unknown = [folder.id for folder in folders if folder.unread_messages is None]
+    counts = (
+        dict(
+            (
+                await db.execute(
+                    select(Message.folder_id, func.count(Message.id))
+                    .where(Message.folder_id.in_(unknown), Message.is_seen.is_(False))
+                    .group_by(Message.folder_id)
+                )
+            ).all()
+        )
+        if unknown
+        else {}
+    )
+    for folder in folders:
+        folder.unread_count = (
+            folder.unread_messages
+            if folder.unread_messages is not None
+            else counts.get(folder.id, 0)
+        )
+
+
 @router.get("", response_model=list[AccountOut])
 async def list_accounts(db: DBSession) -> list[Account]:
     # load_only deliberately excludes the encrypted credential/token columns - none
@@ -78,15 +101,9 @@ async def list_accounts(db: DBSession) -> list[Account]:
     )
     accounts = list(result.scalars().all())
 
-    counts_result = await db.execute(
-        select(Message.folder_id, func.count(Message.id))
-        .where(Message.is_seen.is_(False))
-        .group_by(Message.folder_id)
+    await _populate_unread_counts(
+        db, [folder for account in accounts for folder in account.folders]
     )
-    counts_by_folder = dict(counts_result.all())
-    for account in accounts:
-        for folder in account.folders:
-            folder.unread_count = counts_by_folder.get(folder.id, 0)
 
     return accounts
 
@@ -189,6 +206,7 @@ async def test_connection(account_id: int, db: DBSession) -> TestConnectionResul
 @router.get("/{account_id}/folders", response_model=list[FolderOut])
 async def list_account_folders(account_id: int, db: DBSession) -> list[Folder]:
     account = await _get_account_or_404(db, account_id)
+    await _populate_unread_counts(db, account.folders)
     return account.folders
 
 
@@ -208,4 +226,5 @@ async def update_account_folders(
     await db.commit()
     await db.refresh(account, attribute_names=["folders"])
     _sync_scheduler_upsert(account.id)
+    await _populate_unread_counts(db, account.folders)
     return account.folders

@@ -12,12 +12,12 @@ attachments are fetched on demand and are not persisted.
 - Aggregate multiple IMAP/SMTP accounts and Outlook.com into one chronological inbox.
 - Color-coded account indicator on every message so you always know which mailbox it
   came from.
-- Search cached subject, sender, and recipient metadata across the unified inbox, with
-  an unread-only filter.
+- Search subject, sender, and recipients on the mail server, including uncached old
+  messages. Search the current view or explicitly include all folders; filter unread mail.
 - Reply to or forward messages from any configured account, from a single aggregated
   view.
-- Automatically discover and sync the complete message history of every selectable
-  folder, including Sent, Archive, Junk, and Trash. Browse any folder to read its mail.
+- Automatically discover every selectable folder, including Sent, Archive, Junk, and
+  Trash. Cache recent inbox mail and load older messages in pages when needed.
 - Choose “Include in inbox” folders per account. Combined and account inbox views,
   total unread badges, and new-mail notifications include only those folders.
   Standard `INBOX` folders are included by default.
@@ -170,10 +170,11 @@ old one - no need to touch `.env` or restart anything.
 All selectable folders are discovered on startup and scheduled account refreshes,
 including newly created folders.
 In **Settings → Accounts → Inbox folders**, check the folders to include in inbox views.
-These choices do not change provider folders or stop other folders from syncing.
+These choices do not change provider folders. Other folders are available on demand.
 Expand an account in the sidebar to browse any folder; selecting the account itself
 shows only its marked inbox folders. Search and “Mark all as read” apply within the
-selected inbox or folder view.
+selected inbox or folder view. Search additionally offers **Search all folders** for
+the selected account, or all active accounts from the combined inbox.
 
 Each inbox-marked folder of an active account has its own persistent IMAP IDLE
 connection. Changes trigger reconciliation and committed updates reach open pages
@@ -183,19 +184,21 @@ using fresh OAuth credentials and catching up after reconnecting. Unsupported ID
 or provider connection limits visibly fall back to scheduled inbox polling.
 
 Automatic refreshes default to every 15 minutes for all accounts, including inbox
-safety checks, polling fallback, other folders, and folder discovery. Change
+safety checks, polling fallback, previously opened folders, folder discovery, and
+lightweight unread-count checks for unopened folders. Change
 **Automatic refresh** in Settings to any whole-minute interval from 1 to 1,440 minutes.
 The setting persists across restarts and applies immediately without reconnecting
 accounts. The schedule is the same for visible and hidden pages. Live mail events
 still sync immediately; renewing an idle connection alone does not trigger a sync.
 Visibility leases renew every 20 seconds and expire after 60 seconds, so multiple
 tabs and unexpectedly closed browsers are handled together. Opening or reloading
-a visible page requests a full refresh. Returning to the browser tab does not start
-a sync or reload cached messages. Use **Refresh all** in the bottom status bar to
-manually sync every active account. Every folder click requests
-that folder's refresh while showing cached mail
-immediately. Requests across tabs merge with running work, with at most one merged
-follow-up pass per account. Account work remains serialized and globally bounded.
+loads the selected view without starting full account refreshes. Returning to the
+browser tab does not start a sync or reload cached messages. Use **Refresh all** in
+the bottom status bar to manually refresh every active account. Navigation shows
+cached mail immediately and requests a scoped refresh only when the folder is at
+least 30 seconds stale. Requests across tabs merge with running work, with at most
+one merged follow-up pass per account. Work yields account ownership between
+bounded folder passes, and navigation can prioritize the requested folder.
 The legacy per-account `sync_interval_seconds` API/database field and interval
 environment settings remain accepted for compatibility; they no longer control
 refresh timing.
@@ -229,17 +232,41 @@ Keep a single backend process: presence, event subscriptions, and connection sta
 held in memory. Reverse proxies must allow long-lived `/api/sync/events` responses;
 this endpoint disables buffering and caching and sends a heartbeat every 15 seconds.
 
-The first sync imports all message headers in batches of 200 and resumes after an
-interruption. Larger accounts may take time to finish. Bodies and attachments require
-an online connection and are fetched only when opened or downloaded. Historical
-imports do not generate new-mail notifications. Mail flags and removals are reconciled
-on subsequent syncs; folders removed on the provider are removed from the local cache
-after successful discovery.
+The first inbox sync caches the latest 200 headers, then tracks new arrivals using
+a separate live UID cursor. Browsing and searching fetch headers in pages of 50;
+older history does not have to finish importing before the app can be used. Already
+cached history is retained. Message bodies and attachments require an online
+connection; bodies are reused in browser memory after opening and are never stored
+in the database. Reopening a cached body still marks its message read.
+
+Servers advertising QRESYNC receive a resynchronizing EXAMINE with the saved
+UIDVALIDITY, modification sequence, and a compact set of known UIDs. Changed flags
+and VANISHED responses update the cache. Rejected QRESYNC falls back to CONDSTORE
+CHANGEDSINCE, then baseline IMAP when necessary, including per-mailbox NOMODSEQ.
+An unchanged folder with a modification sequence needs only a status check.
+LIST-STATUS batches folder counters when available. Baseline IMAP reconciles cached
+flags in rotating batches of 200 rather than walking the entire history per refresh.
+Folders removed on the provider are removed locally after successful discovery.
+
+Search shows cached matches while a cancellable server query checks the requested
+folders. Results include old uncached mail, fetch only matching headers, and page
+without importing unrelated history. Incomplete results identify folders that could
+not be checked. SORT orders results by date where supported; otherwise servers are
+queried in descending UID order and fetched page buffers are merged by message date.
+Server queries expire after five minutes and are recreated when needed. Changing a
+pending search cancels its work. Unread counts and **Mark all as read** include
+uncached messages. Historical page loads never generate new-mail notifications.
+
+Folder events update affected message lists and counters and are coalesced for 250
+milliseconds. Unchanged passes publish connection state without invalidating mail;
+ordinary folder events never redownload an open message body.
 
 Existing installations migrate automatically on container startup. Existing message
-IDs are retained while older history is backfilled. Only standard `INBOX` folders
+IDs and cached headers are retained; the message table gains indexes and prevents
+ID reuse after a mailbox reset. This one-time migration can take longer for a large
+existing cache. Only standard `INBOX` folders
 start marked for inbox inclusion; explicitly mark any additional folders after the
-upgrade. Previously disabled folders now synchronize automatically. Copies in multiple
+upgrade. All selectable folders remain available. Copies in multiple
 marked folders appear as separate messages.
 
 ## Building from source

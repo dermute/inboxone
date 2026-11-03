@@ -266,7 +266,7 @@ async def test_policy_global_interval_visible_hidden_and_polling(mail, monkeypat
     scheduler._accounts[folder_id] = mail.account_id
     live.set_watcher(folder_id, state="connected")
     await scheduler._tick()
-    assert (mail.account_id,) in scheduled
+    assert (mail.account_id, {folder_id}, True) in scheduled
     scheduled.clear()
     current[0] += 60
     await scheduler._tick()
@@ -300,7 +300,7 @@ async def test_policy_global_interval_visible_hidden_and_polling(mail, monkeypat
         await db.commit()
         other_id = other.id
     await scheduler._tick()
-    assert scheduled == [(other_id,)]
+    assert scheduled == [(other_id, set(), True)]
     scheduled.clear()
     current[0] = 2199
     live.presence("visible-tab", True)
@@ -373,7 +373,7 @@ async def test_events_overflow_and_committed_ordering(mail, monkeypatch):
             event = await asyncio.wait_for(events.get(), 0.05)
         except TimeoutError:
             continue
-        if event["type"] == "folder":
+        if event["type"] in {"folder", "snapshot"}:
             async with mail.factory() as db:
                 observed |= bool(await db.scalar(select(Message).where(Message.uid == 2)))
     await task

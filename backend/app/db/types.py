@@ -1,7 +1,20 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import DateTime
+from sqlalchemy import DateTime, String
 from sqlalchemy.types import TypeDecorator
+
+
+class ModSequence(TypeDecorator):
+    """IMAP mod-sequences are unsigned 64-bit values; SQLite INTEGER is signed."""
+
+    impl = String(20)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return str(value) if value is not None else None
+
+    def process_result_value(self, value, dialect):
+        return int(value) if value is not None else None
 
 
 class UTCDateTime(TypeDecorator):

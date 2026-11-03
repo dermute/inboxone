@@ -9,6 +9,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from app.api import (
     routes_accounts,
     routes_auth,
+    routes_mailbox_queries,
     routes_messages,
     routes_oauth_ms,
     routes_settings,
@@ -32,17 +33,23 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        from app.services.mailbox_queries import stop
+
+        await stop()
         await stop_scheduler()
 
 
 app = FastAPI(title="inboxone", lifespan=lifespan)
 
-app.add_middleware(SessionMiddleware, secret_key=get_settings().secret_key, max_age=60 * 60 * 24 * 30)
+app.add_middleware(
+    SessionMiddleware, secret_key=get_settings().secret_key, max_age=60 * 60 * 24 * 30
+)
 
 app.include_router(routes_auth.router)
 app.include_router(routes_accounts.router)
 app.include_router(routes_oauth_ms.router)
 app.include_router(routes_messages.router)
+app.include_router(routes_mailbox_queries.router)
 app.include_router(routes_sync.router)
 app.include_router(routes_settings.router)
 

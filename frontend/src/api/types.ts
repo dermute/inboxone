@@ -76,6 +76,10 @@ export interface MessageSummary {
 export interface MessageListPage {
   items: MessageSummary[];
   next_cursor: string | null;
+  query_status?: "pending" | "complete" | "partial";
+  folders_checked?: number;
+  folders_total?: number;
+  errors?: { folder_id: number; name: string; error: string }[];
 }
 
 export interface AttachmentMeta {

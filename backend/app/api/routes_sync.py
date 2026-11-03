@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -78,7 +79,10 @@ async def events(request: Request):
 
 @router.post("/trigger")
 async def trigger_sync(
-    db: DBSession, account_id: int | None = None, folder_id: int | None = None
+    db: DBSession,
+    account_id: int | None = None,
+    folder_id: int | None = None,
+    navigation: bool = False,
 ) -> dict:
     if folder_id is not None:
         folder = await db.get(Folder, folder_id)
@@ -91,9 +95,29 @@ async def trigger_sync(
     if account_id is not None:
         query = query.where(Account.id == account_id)
     ids = list((await db.scalars(query)).all())
+    triggered = []
     for aid in ids:
-        request_sync(aid, {folder_id} if folder_id is not None else None, folder_id is None)
-    return {"triggered": ids}
+        if navigation:
+            scope_query = select(Folder).where(Folder.account_id == aid)
+            scope_query = (
+                scope_query.where(Folder.id == folder_id)
+                if folder_id is not None
+                else scope_query.where(Folder.is_inbox.is_(True))
+            )
+            targets = (await db.scalars(scope_query)).all()
+            stale = {
+                folder.id
+                for folder in targets
+                if folder.last_synced_at is None
+                or (datetime.now(UTC) - folder.last_synced_at).total_seconds() >= 30
+            }
+            if stale:
+                request_sync(aid, stale, False, priority=True)
+                triggered.append(aid)
+        else:
+            request_sync(aid, {folder_id} if folder_id is not None else None, folder_id is None)
+            triggered.append(aid)
+    return {"triggered": triggered}
 
 
 @router.post("/retry")
