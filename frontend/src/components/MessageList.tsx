@@ -102,7 +102,7 @@ export default function MessageList({
   }
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full min-h-0 flex-col">
       <div className="glass-divider flex shrink-0 items-center gap-2 border-b px-4 py-2">
         <button
           onClick={onOpenRail}
@@ -144,9 +144,6 @@ export default function MessageList({
         <input type="checkbox" checked={allFolders} onChange={(event) => onAllFoldersChange(event.target.checked)} />
         Search all folders
       </label>}
-      {checking && <div role="status" className="px-4 py-1 text-xs text-gray-600 dark:text-gray-300">
-        {searchQuery ? "Searching mail…" : "Checking for messages…"}{progress && ` ${progress}`}
-      </div>}
       {warning && <p role="alert" className="px-4 py-2 text-xs text-amber-700 dark:text-amber-300">{warning}</p>}
       {isLoading ? (
         <div
@@ -176,7 +173,7 @@ export default function MessageList({
           role="list"
           aria-label="Messages"
           onKeyDown={handleListKeyDown}
-          className="flex-1 divide-y divide-black/[0.06] overflow-y-auto dark:divide-white/10"
+          className="min-h-0 flex-1 divide-y divide-black/[0.06] overflow-y-auto dark:divide-white/10"
         >
           {messages.map((m) => (
             <MessageListItem
@@ -192,6 +189,16 @@ export default function MessageList({
           <li ref={sentinelRef} aria-hidden="true" className="h-4" />
         </ul>
       )}
+      <div
+        role="status"
+        aria-label="Mailbox updates"
+        aria-atomic="true"
+        className="glass-divider flex h-7 shrink-0 items-center border-t px-4 text-xs text-gray-600 dark:text-gray-300"
+      >
+        {checking && <span className="truncate">
+          {searchQuery ? "Searching mail…" : "Checking for messages…"}{progress && ` ${progress}`}
+        </span>}
+      </div>
     </div>
   );
 }
