@@ -9,7 +9,7 @@ Use this roadmap to improve mail correctness, reliability, maintainability, usab
 | Initial review of `7448fa6` | Complete |
 | 1. Correctness, security and privacy | Complete |
 | 2. Architecture and reliability | Complete |
-| 3. UI and user experience | Pending |
+| 3. UI and user experience | Complete |
 | 4. Performance | Pending |
 | Optional features | Awaiting individual requests |
 
@@ -143,23 +143,23 @@ Start with `backend/app/api/routes_messages.py` and `backend/app/services/imap_c
 
 ### 3.1 Visual system and layout
 
-- [ ] Preserve the three-pane desktop layout, account colors, mobile drawer and single-pane mobile navigation.
-- [ ] Simplify translucent surfaces, animation, blur and decorative effects. Use consistent color, spacing, typography, borders and radii. Aim for 12–16 px radii on major panels.
-- [ ] Add resizable sidebar and list widths, locally remembered layout preferences and comfortable or compact density.
-- [ ] Verify light, dark and system themes, contrast, keyboard focus, reduced motion and smaller desktop layouts.
+- [x] Preserve the three-pane desktop layout, account colors, mobile drawer and single-pane mobile navigation.
+- [x] Simplify translucent surfaces, animation, blur and decorative effects. Use consistent color, spacing, typography, borders and radii. Aim for 12–16 px radii on major panels.
+- [x] Add resizable sidebar and list widths, locally remembered layout preferences and comfortable or compact density.
+- [x] Verify light, dark and system themes, contrast, keyboard focus, reduced motion and smaller desktop layouts.
 
 ### 3.2 Message list and reading pane
 
-- [ ] Distinguish selected, read and unread rows. Improve account identification in combined views and remove empty snippet placeholders.
-- [ ] Clarify search, filtering, empty, loading, incomplete and failure states. Keep actions accessible by keyboard and touch. Preserve scroll position across refresh and navigation.
-- [ ] Add collapsible sender and recipient metadata, including CC. Handle long subjects and addresses.
-- [ ] Group reading actions consistently, integrate privacy controls and improve attachment names and sizes. Preserve reading space on mobile.
+- [x] Distinguish selected, read and unread rows. Improve account identification in combined views and remove empty snippet placeholders.
+- [x] Clarify search, filtering, empty, loading, incomplete and failure states. Keep actions accessible by keyboard and touch. Preserve scroll position across refresh and navigation.
+- [x] Add collapsible sender and recipient metadata, including CC. Handle long subjects and addresses.
+- [x] Group reading actions consistently, integrate privacy controls and improve attachment names and sizes. Preserve reading space on mobile.
 
 ### 3.3 Composer
 
-- [ ] Add recipient validation, address chips, BCC and basic TipTap formatting. Make the sending account clear.
-- [ ] Protect dirty drafts during navigation and reload using in-memory state and discard warnings. Do not persist message bodies without explicit approval.
-- [ ] Preserve draft content until submission results are known. Test pending, partial acceptance and complete failure states.
+- [x] Add recipient validation, address chips, BCC and basic TipTap formatting. Make the sending account clear.
+- [x] Protect dirty drafts during navigation and reload using in-memory state and discard warnings. Do not persist message bodies without explicit approval.
+- [x] Preserve draft content until submission results are known. Test pending, partial acceptance and complete failure states.
 
 **Phase gate** — Extend browser regressions and inspect realistic synthetic mail at 1920×1080, 1366×768, 1024×768, 768×1024, 390×844 and 320×568. Cover both themes, keyboard and touch, long headers, empty and large mailboxes, offline operation and provider errors.
 
@@ -243,3 +243,15 @@ Copy this section for each handoff.
 - The production JavaScript bundle grew from 645.17 kB to 829.57 kB minified and from 200.01 kB to 260.22 kB gzipped. Vite still reports the chunk size warning. Bundle attribution and optimization are deferred to Phase 4.
 - The workflow passed local actionlint and checks for its triggers, permissions, fresh image builds and publication prerequisites. Pull requests and weekly runs are configured for verification. A successful main push publishes the tested image after all jobs pass. Hosted execution and publication were not exercised in this session. All runtime checks used synthetic data and fake providers.
 - The next unfinished task is Phase 3.1, pending a separate request.
+
+## Phase 3 session report — 2026-12-17
+
+- Started from `db9e4f2`. The archived baseline passed 124 backend tests, Ruff, dependency checks, four Node tests, TypeScript, Vite and the synthetic Chromium suite.
+- Retained the desktop three-pane layout and the mobile drawer. Added pointer and keyboard resizing for the accounts and message list panes, solid surfaces, local width and density preferences, and light, dark and system theme controls.
+- Updated the message list and reader for mailbox scope, account labels, offline and incomplete results, scroll restoration, touch actions, recipient details and attachment names and sizes.
+- Added validated address chips and BCC, basic TipTap formatting and sending-account details. Drafts remain in memory. The editor protects edits during discard, reload and pending submission, keeps drafts on failure and reports partial acceptance.
+- The production Chromium viewport checks passed at 1920×1080, 1366×768, 1024×768, 768×1024, 390×844 and 320×568 in both themes. The checks cover the drawer, mobile Back focus, width and density persistence, system theme changes, text contrast and reduced motion. Reviewed the inbox, reader, drawer and Settings screenshots from the synthetic mailbox. Set `INBOX_SCREENSHOTS` to save a new set.
+- The backend verification passed 125 tests and Ruff, including a test that BCC addresses reach the SMTP envelope and stay out of transmitted MIME. The 50,000-message fixture timed out during an overlapping duplicate test run. It passed in the full verification run and in isolated rechecks.
+- The frontend passed seven Node tests, TypeScript, the Vite production build and the full synthetic Chromium suite. The reader and composer regressions cover offline mail, provider errors, pending submission, partial acceptance and full failure. The production JavaScript bundle is 843.95 kB minified and 264.59 kB gzipped. The Vite bundle size warning remains.
+- The clean image built with freshly resolved Alpine bases and dependencies. Its JavaScript and CSS asset hashes matched the Chromium-tested build. The network-isolated container passed startup, fresh migration to revision 0008, static assets, SPA and API routing, login, fake-provider sync and graceful shutdown.
+- The Phase 3 gate is complete. All mail and provider checks used synthetic data. The next unfinished task is Phase 4.1, pending a separate request.

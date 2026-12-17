@@ -2,6 +2,8 @@ import { useEffect } from "react";
 import { BrowserRouter, Navigate, Route, Routes, Outlet, useNavigate } from "react-router-dom";
 
 import { useAuth } from "./api/useAuth";
+import ComposeModal from "./components/ComposeModal";
+import { useLayoutStore } from "./store/layoutStore";
 import NewMailWatcher from "./components/NewMailWatcher";
 import StatusBar from "./components/StatusBar";
 import LiveUpdates from "./components/LiveUpdates";
@@ -25,10 +27,11 @@ function RequireAuth({ isAuthenticated, isLoading }: { isAuthenticated: boolean;
   return (
     <>
       <div className="flex h-dvh flex-col">
-        <div className="min-h-0 flex-1 overflow-y-auto"><Outlet /></div>
+        <main className="min-h-0 flex-1 overflow-y-auto"><Outlet /></main>
         <StatusBar />
         <LiveUpdates />
       </div>
+      <ComposeModal />
       <NewMailWatcher />
       <TabUnreadIndicator />
       <Toaster />
@@ -39,6 +42,8 @@ function RequireAuth({ isAuthenticated, isLoading }: { isAuthenticated: boolean;
 export default function App() {
   const { isAuthenticated, isLoading } = useAuth();
   useMailQueueSession(isAuthenticated, isLoading);
+  const density = useLayoutStore((s) => s.density);
+  useEffect(() => { document.body.dataset.density = density; }, [density]);
   return (
     <BrowserRouter>
       <Routes>

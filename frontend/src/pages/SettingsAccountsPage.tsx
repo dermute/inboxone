@@ -1,3 +1,5 @@
+import ThemeToggle from "../components/ThemeToggle";
+import { useLayoutStore } from "../store/layoutStore";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 
@@ -61,9 +63,9 @@ function AccountRow({ account, onEdit }: { account: Account; onEdit: (account: A
 
   return (
     <div className="glass-card overflow-hidden">
-      <div className="flex items-center gap-3 px-4 py-3">
+      <div className="flex flex-wrap items-center gap-2 px-4 py-3 sm:flex-nowrap">
         <span className="h-3 w-3 shrink-0 rounded-full" style={{ backgroundColor: account.color }} />
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 basis-[calc(100%_-_2rem)] sm:basis-auto">
           <div className="truncate font-medium">{account.name}</div>
           <div className="truncate text-xs text-gray-500 dark:text-gray-400">
             {account.protocol === "oauth_microsoft" ? "Outlook / Microsoft 365" : account.imap_host}
@@ -133,6 +135,8 @@ function AccountRow({ account, onEdit }: { account: Account; onEdit: (account: A
 }
 
 export default function SettingsAccountsPage() {
+  const density = useLayoutStore((s) => s.density);
+  const setDensity = useLayoutStore((s) => s.setDensity);
   const { data: accounts, isLoading } = useAccounts();
   const [modalOpen, setModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
@@ -153,7 +157,7 @@ export default function SettingsAccountsPage() {
   }
 
   return (
-    <div className="mx-auto max-w-2xl px-6 py-8">
+    <div className="mx-auto max-w-3xl px-3 py-5 sm:px-6 sm:py-8">
       <div className="mb-6 flex items-center justify-between">
         <div>
           <Link
@@ -168,6 +172,24 @@ export default function SettingsAccountsPage() {
           Add account
         </button>
       </div>
+
+      <section aria-labelledby="appearance-heading" className="glass-panel mb-4 p-4">
+        <h2 id="appearance-heading" className="mb-3 text-sm font-semibold">Appearance</h2>
+        <div className="flex flex-wrap items-end gap-x-6 gap-y-3">
+          <div className="w-36 space-y-1">
+            <p className="text-xs text-(--ui-muted)">Theme</p>
+            <ThemeToggle />
+          </div>
+          <label className="space-y-1">
+            <span className="block text-xs text-(--ui-muted)">Message density</span>
+            <select className="input" value={density}
+              onChange={(event) => setDensity(event.target.value === "compact" ? "compact" : "comfortable")}>
+              <option value="comfortable">Comfortable</option>
+              <option value="compact">Compact</option>
+            </select>
+          </label>
+        </div>
+      </section>
 
       <RefreshSettings />
 

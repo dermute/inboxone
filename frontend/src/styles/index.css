@@ -1,111 +1,138 @@
 @import "tailwindcss";
 @config "../../tailwind.config.js";
 
-html,
-body,
-#root {
-  height: 100%;
+:root {
+  color-scheme: light;
+  --ui-canvas: #edf0f5;
+  --ui-surface: #fff;
+  --ui-subtle: #f5f7fb;
+  --ui-border: #dce2ec;
+  --ui-handle: #75839a;
+  --ui-text: #192338;
+  --ui-muted: #526179;
+  --ui-accent: #4842ba;
+  --ui-selected: #eeedff;
 }
+
+:root.dark {
+  color-scheme: dark;
+  --ui-canvas: #10141d;
+  --ui-surface: #181e2a;
+  --ui-subtle: #212939;
+  --ui-border: #313e51;
+  --ui-handle: #63738a;
+  --ui-text: #eef1f8;
+  --ui-muted: #aab8cf;
+  --ui-accent: #bfbaff;
+  --ui-selected: #302c53;
+}
+
+html, body, #root { height: 100%; }
 
 body {
-  @apply text-gray-900 dark:text-gray-100;
-  font-family:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, ui-sans-serif, sans-serif;
-  /* Quiet, desaturated aurora: color reads as ambient glow behind the glass,
-     never as a pattern competing with text through it. */
-  background-color: #e8ecf6;
-  background-image:
-    radial-gradient(circle at 12% 18%, rgba(99, 102, 241, 0.18), transparent 45%),
-    radial-gradient(circle at 88% 12%, rgba(236, 72, 153, 0.13), transparent 48%),
-    radial-gradient(circle at 25% 88%, rgba(16, 185, 129, 0.14), transparent 48%),
-    radial-gradient(circle at 88% 85%, rgba(59, 130, 246, 0.16), transparent 48%);
-  background-attachment: fixed;
-  background-size: 180% 180%;
-  animation: drift 40s ease-in-out infinite alternate;
-}
-
-.dark body {
-  background-color: #08080b;
-  background-image:
-    radial-gradient(circle at 12% 18%, rgba(99, 102, 241, 0.24), transparent 48%),
-    radial-gradient(circle at 88% 12%, rgba(236, 72, 153, 0.14), transparent 50%),
-    radial-gradient(circle at 25% 88%, rgba(16, 185, 129, 0.12), transparent 50%),
-    radial-gradient(circle at 88% 85%, rgba(59, 130, 246, 0.16), transparent 50%);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  body {
-    animation: none;
-  }
+  background: var(--ui-canvas);
+  color: var(--ui-text);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, sans-serif;
 }
 
 @layer base {
-  /* One keyboard-focus style for every control instead of the browser default
-     outline. Text inputs are excluded - .input has its own focus ring. */
-  :where(button, [role="button"], a, select, summary, input[type="checkbox"], input[type="radio"], input[type="color"]):focus-visible {
-    @apply outline-hidden ring-2 ring-indigo-500/80 dark:ring-indigo-400/80;
-  }
-}
-
-@keyframes drift {
-  0% {
-    background-position: 0% 0%, 100% 0%, 0% 100%, 100% 100%;
-  }
-  100% {
-    background-position: 8% 10%, 92% 4%, 6% 92%, 94% 94%;
+  :focus-visible {
+    outline: 2px solid var(--ui-accent);
+    outline-offset: 2px;
   }
 }
 
 @layer components {
   .input {
-    @apply w-full rounded-xl border border-black/10 bg-white/85 px-3 py-1.5 text-sm text-gray-900 outline-hidden backdrop-blur-md transition placeholder:text-gray-500 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-400/30 dark:border-white/10 dark:bg-white/[0.08] dark:text-gray-100 dark:placeholder:text-gray-500 dark:focus:bg-white/[0.14];
+    @apply w-full rounded-lg border px-3 py-1.5 text-sm;
+    border-color: var(--ui-border);
+    background: var(--ui-surface);
+    color: var(--ui-text);
   }
 
-  /* A large floating frosted surface - the main structural building block.
-     Opaque enough that text contrast never depends on what's behind it;
-     the backdrop-blur + faint aurora is what keeps it feeling like glass. */
-  .glass-panel {
-    @apply relative isolate rounded-[28px] border border-black/[0.06] bg-white/80 shadow-[0_8px_40px_-12px_rgba(30,41,59,0.25)] backdrop-blur-2xl dark:border-white/10 dark:bg-[#17171c]/75 dark:shadow-[0_8px_40px_-12px_rgba(0,0,0,0.6)];
+  .input::placeholder { color: var(--ui-muted); }
+
+  .glass-panel, .glass-card {
+    @apply relative isolate border;
+    border-color: var(--ui-border);
+    background: var(--ui-surface);
   }
 
-  /* A smaller frosted surface nested inside a panel or floating on its own (rows, dialogs). */
-  .glass-card {
-    @apply relative isolate rounded-2xl border border-black/[0.06] bg-white/90 backdrop-blur-xl dark:border-white/10 dark:bg-[#1e1e24]/85;
-  }
+  .glass-panel { border-radius: 14px; }
+  .glass-card { border-radius: 10px; }
 
-  /* Specular top-edge highlight, the detail that reads as "glass" rather than "frosted plastic". */
-  .glass-panel::before,
-  .glass-card::before {
-    content: "";
-    @apply pointer-events-none absolute inset-x-0 top-0 h-px rounded-t-[inherit] bg-linear-to-r from-transparent via-white/70 to-transparent dark:via-white/20;
+  .glass-button, .glass-button-primary, .glass-button-danger {
+    @apply rounded-lg border px-3 py-2 text-sm font-medium disabled:opacity-50;
   }
 
   .glass-button {
-    @apply rounded-full border border-black/10 bg-white/70 px-4 py-2 text-sm font-medium text-gray-700 backdrop-blur-md transition hover:bg-white active:scale-[0.98] disabled:cursor-default disabled:opacity-50 dark:border-white/10 dark:bg-white/[0.08] dark:text-gray-200 dark:hover:bg-white/[0.16];
+    border-color: var(--ui-border);
+    background: var(--ui-surface);
+    color: var(--ui-text);
   }
 
-  .glass-button-primary {
-    @apply rounded-full bg-linear-to-b from-indigo-500 to-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-[0_6px_20px_-6px_rgba(79,70,229,0.7)] transition hover:from-indigo-400 hover:to-indigo-600 hover:shadow-[0_8px_24px_-6px_rgba(79,70,229,0.85)] active:scale-[0.98] disabled:cursor-default disabled:opacity-50 disabled:hover:from-indigo-500 disabled:hover:to-indigo-600 disabled:hover:shadow-[0_6px_20px_-6px_rgba(79,70,229,0.7)];
+  .glass-button:hover:not(:disabled), .glass-hover:hover { background: var(--ui-subtle); }
+
+  .glass-button-primary { @apply border-transparent bg-indigo-700 text-white hover:bg-indigo-800 dark:bg-indigo-300 dark:text-indigo-950 dark:hover:bg-indigo-200; }
+  .glass-button-danger { @apply border-red-200 bg-red-50 text-red-700 hover:bg-red-100 dark:border-red-400/40 dark:bg-red-950 dark:text-red-200 dark:hover:bg-red-900; }
+  .glass-badge { @apply rounded-md bg-indigo-700 px-1.5 py-0.5 text-xs font-semibold tabular-nums text-white dark:bg-indigo-300 dark:text-indigo-950; }
+  .glass-divider { border-color: var(--ui-border); }
+  .glass-selected { background: var(--ui-selected); color: var(--ui-accent); }
+
+  .drawer-overlay { background: #080d1a80; }
+  .app-status { background: var(--ui-surface); color: var(--ui-muted); }
+  .message-row { padding-block: .625rem; }
+  [data-density="compact"] .message-row { padding-block: .25rem; }
+
+  .mail-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    height: 100%;
+    padding: 8px;
   }
 
-  .glass-button-danger {
-    @apply rounded-full border border-red-200 bg-red-50/90 px-4 py-2 text-sm font-medium text-red-700 backdrop-blur-md transition hover:bg-red-100 active:scale-[0.98] disabled:cursor-default disabled:opacity-50 dark:border-red-400/30 dark:bg-red-400/15 dark:text-red-300 dark:hover:bg-red-400/25;
+  .pane-resizer { display: none; }
+
+  @media (min-width: 1024px) {
+    .mail-layout {
+      grid-template-columns: var(--rail-width) 12px var(--list-width) 12px minmax(0, 1fr);
+      padding: 12px;
+    }
+
+    .pane-resizer {
+      position: relative;
+      display: block;
+      cursor: col-resize;
+      border-radius: 6px;
+      touch-action: none;
+    }
+
+    .pane-resizer::after {
+      content: "";
+      position: absolute;
+      top: 50%;
+      left: 5px;
+      width: 2px;
+      height: 24px;
+      transform: translateY(-50%);
+      border-radius: 3px;
+      background: var(--ui-handle);
+    }
+
+    .pane-resizer:is(:hover, :focus-visible, :active)::after { background: var(--ui-accent); }
   }
 
-  /* Solid fill, not a translucent tint - unread counts need to be unmistakable at a glance. */
-  .glass-badge {
-    @apply rounded-full bg-indigo-600 px-1.5 py-0.5 text-xs font-semibold text-white shadow-xs dark:bg-indigo-500;
+  @media (pointer: coarse) {
+    .theme-option, .rail-icon { min-width: 44px; min-height: 44px; }
+    .rail-target, .app-status button { min-height: 44px; }
   }
+}
 
-  .glass-divider {
-    @apply border-black/[0.07] dark:border-white/10;
-  }
-
-  .glass-hover {
-    @apply transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06];
-  }
-
-  .glass-selected {
-    @apply bg-indigo-500/10 text-indigo-700 dark:bg-indigo-400/15 dark:text-indigo-300;
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
   }
 }

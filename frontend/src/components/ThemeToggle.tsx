@@ -14,7 +14,7 @@ export default function ThemeToggle() {
   const setPreference = useThemeStore((s) => s.setPreference);
 
   return (
-    <div className="glass-card flex gap-0.5 p-0.5">
+    <div role="group" aria-label="Color theme" className="glass-card flex gap-0.5 p-0.5">
       {OPTIONS.map((opt) => (
         <button
           key={opt.value}
@@ -22,9 +22,9 @@ export default function ThemeToggle() {
           title={opt.label}
           aria-label={opt.label}
           aria-pressed={preference === opt.value}
-          className={`flex flex-1 items-center justify-center rounded-xl py-1 text-xs transition-colors ${
+          className={`theme-option flex min-w-7 flex-1 items-center justify-center rounded-md py-1 text-xs transition-colors ${
             preference === opt.value
-              ? "bg-indigo-500/10 dark:bg-indigo-400/15"
+              ? "glass-selected"
               : "glass-hover"
           }`}
         >

@@ -4,7 +4,7 @@ import { BellIcon, BellOffIcon } from "./icons";
 const SUPPORTED = typeof window !== "undefined" && "Notification" in window && window.isSecureContext;
 
 const disabledClasses =
-  "glass-card flex w-full cursor-not-allowed items-center justify-center rounded-2xl py-1 text-xs text-gray-400 dark:text-gray-600";
+  "glass-card flex h-full w-full cursor-not-allowed rail-icon items-center justify-center py-1 text-xs text-gray-400 dark:text-gray-600";
 
 export default function NotificationToggle() {
   const enabled = useNotificationStore((s) => s.enabled);
@@ -55,7 +55,7 @@ export default function NotificationToggle() {
       title={enabled ? "New-mail notifications on - click to turn off" : "Turn on new-mail notifications"}
       aria-label={enabled ? "Turn off new-mail notifications" : "Turn on new-mail notifications"}
       aria-pressed={enabled}
-      className={`glass-card flex w-full items-center justify-center rounded-2xl py-1 text-xs transition-colors ${
+      className={`glass-card flex h-full w-full rail-icon items-center justify-center py-1 text-xs transition-colors ${
         enabled ? "bg-indigo-500/10 dark:bg-indigo-400/15" : "glass-hover"
       }`}
     >

@@ -75,14 +75,20 @@ export function messageBody(detail: MessageDetail, images = false) {
   return { html: output.innerHTML, hasImages };
 }
 
-export function readingDocument(body: string, images: boolean) {
+export function readingDocument(body: string, images: boolean, plainText: boolean) {
   return `<!doctype html><html><head>
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src ${images ? "https: http:" : "'none'"}">
     <meta name="referrer" content="no-referrer">
     <style>
-      :root { color-scheme: light; background: white; color: #111 }
+      :root { color-scheme: light; background: #fff; color: #192338 }
+      a { color: #4842ba }
+      @media (prefers-color-scheme: dark) {
+        :root { color-scheme: dark; background: #181e2a; color: #eef1f8 }
+        a { color: #bfbaff }
+      }
       body { margin: 12px; font: 14px system-ui,sans-serif; overflow-wrap: anywhere }
       pre { white-space: pre-wrap }
+      .plain-text pre { margin: 0; max-width: 80ch; font: inherit; line-height: 1.65 }
       img { max-width: 100%; height: auto }
-    </style></head><body>${body}</body></html>`;
+    </style></head><body class="${plainText ? "plain-text" : ""}">${body}</body></html>`;
 }

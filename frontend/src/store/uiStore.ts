@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-interface ComposeState {
+export interface ComposeState {
   open: boolean;
   mode: "reply" | "forward";
   sourceMessageId: number | null;
@@ -45,7 +45,7 @@ const initialCompose: ComposeState = {
   quotedHtml: "",
 };
 
-export const useUiStore = create<UiState>((set) => ({
+export const useUiStore = create<UiState>((set, get) => ({
   selectedAccountId: null,
   selectedFolderId: null,
   selectedMessageId: null,
@@ -54,11 +54,11 @@ export const useUiStore = create<UiState>((set) => ({
   setSelectedFolderId: (id) => set({ selectedFolderId: id }),
   setSelectedMessageId: (id) => set({ selectedMessageId: id }),
   openReply: (params) =>
-    set({
+    !get().compose.open && set({
       compose: { open: true, mode: "reply", ...params },
     }),
   openForward: (params) =>
-    set({
+    !get().compose.open && set({
       compose: { open: true, mode: "forward", ...params },
     }),
   closeCompose: () => set({ compose: initialCompose }),

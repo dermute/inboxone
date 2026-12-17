@@ -1,6 +1,6 @@
-import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
+import { onlineManager, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import * as Dialog from "@radix-ui/react-dialog";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 
 import { useProjectedAccounts } from "../api/useAccounts";
 import { mailKeys } from "../api/mailKeys";
@@ -8,7 +8,8 @@ import { api } from "../api/client";
 import { cachedMessageSummary, useMessages } from "../api/useMessages";
 import type { MessageDetail, MessageListPage } from "../api/types";
 import AccountFilterRail from "../components/AccountFilterRail";
-import ComposeModal from "../components/ComposeModal";
+import PaneResizer from "../components/PaneResizer";
+import { paneBounds, useLayoutStore } from "../store/layoutStore";
 import MessageList from "../components/MessageList";
 import MessageReadingPane from "../components/MessageReadingPane";
 import { enqueueDelete, enqueueMarkAll, enqueueSeen, useMailQueue } from "../store/mailQueue";
@@ -17,6 +18,7 @@ import { toast } from "../store/toastStore";
 import { useUiStore } from "../store/uiStore";
 
 export default function InboxPage() {
+  const online = useSyncExternalStore(onlineManager.subscribe, () => onlineManager.isOnline());
   const projectedAccounts = useProjectedAccounts();
   const accounts = projectedAccounts ?? [];
   const queue = useMailQueue();
@@ -65,6 +67,40 @@ export default function InboxPage() {
   }), [selectedAccountId, selectedFolderId, unreadOnly, debouncedSearch, allFolders]);
   const messagesQuery = useMessages(filters);
   const [railOpen, setRailOpen] = useState(false);
+  const layoutRef = useRef<HTMLDivElement>(null);
+  const drawerTrigger = useRef<HTMLElement | null>(null);
+  const [layoutWidth, setLayoutWidth] = useState(0);
+  const savedRailWidth = useLayoutStore((s) => s.railWidth);
+  const savedListWidth = useLayoutStore((s) => s.listWidth);
+  const railMax = Math.max(paneBounds.railWidth.min, Math.min(paneBounds.railWidth.max, Math.floor(layoutWidth * .26)));
+  const listMax = Math.max(paneBounds.listWidth.min, Math.min(paneBounds.listWidth.max, Math.floor(layoutWidth * .40)));
+  const railWidth = Math.min(savedRailWidth, railMax);
+  const listWidth = Math.min(savedListWidth, listMax);
+
+  useEffect(() => {
+    const layout = layoutRef.current;
+    if (!layout) return;
+    const observer = new ResizeObserver(([entry]) => setLayoutWidth(entry.contentRect.width));
+    observer.observe(layout);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const desktop = window.matchMedia("(min-width: 1024px)");
+    const closeOnDesktop = () => { if (desktop.matches) setRailOpen(false); };
+    desktop.addEventListener("change", closeOnDesktop);
+    return () => desktop.removeEventListener("change", closeOnDesktop);
+  }, []);
+
+  function returnToList() {
+    setSelectedMessageId(null);
+    const previousId = selectedMessageId;
+    requestAnimationFrame(() => {
+      const row = layoutRef.current?.querySelector<HTMLElement>(`[data-msg-row="${previousId}"]`);
+      const search = layoutRef.current?.querySelector<HTMLElement>('#message-search');
+      (row ?? search)?.focus({ preventScroll: true });
+    });
+  }
 
   const messages = useMemo(() => {
     const unfilteredPages: MessageListPage[] = [];
@@ -122,29 +158,40 @@ export default function InboxPage() {
   );
 
   return (
-    <div className="flex h-full gap-3 p-3">
-      <div className="hidden shrink-0 lg:block lg:h-full">{rail}</div>
+    <div ref={layoutRef} className="mail-layout" style={{
+      "--rail-width": `${railWidth}px`, "--list-width": `${listWidth}px`,
+    } as CSSProperties}>
+      <div id="account-rail" className="hidden min-h-0 min-w-0 lg:block">{rail}</div>
+      <PaneResizer pane="railWidth" label="Resize accounts and folders" panelId="account-rail" width={railWidth} max={railMax} />
       {/* Below lg the rail becomes a drawer; Radix supplies focus trap and Esc. */}
       <Dialog.Root open={railOpen} onOpenChange={setRailOpen}>
         <Dialog.Portal>
-          <Dialog.Overlay className="fixed inset-0 z-40 bg-black/30 backdrop-blur-sm lg:hidden" />
+          <Dialog.Overlay className="fixed inset-0 z-40 drawer-overlay lg:hidden" />
           <Dialog.Content
             aria-describedby={undefined}
-            className="fixed inset-y-0 left-0 z-40 w-72 p-3 lg:hidden"
+            className="fixed inset-y-0 left-0 z-40 w-[min(90vw,20rem)] p-2 lg:hidden"
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              drawerTrigger.current?.focus();
+            }}
           >
             <Dialog.Title className="sr-only">Accounts and folders</Dialog.Title>
+            <Dialog.Close className="glass-button rail-target absolute right-4 top-4 z-10">Close</Dialog.Close>
             {rail}
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
       {/* Below lg only one pane is visible: the list, or the message once one is open. */}
       <div
-        className={`glass-panel w-full shrink-0 overflow-hidden lg:w-[380px] ${
+        id="message-list-panel" className={`glass-panel min-h-0 min-w-0 overflow-hidden ${
           selectedMessageId !== null ? "hidden lg:block" : ""
         }`}
       >
         <MessageList
           messages={messages}
+          scopeKey={JSON.stringify(filters)}
+          showAccount={selectedAccountId === null}
+          offline={!online}
           selectedId={selectedMessageId}
           onSelect={setSelectedMessageId}
           onLoadMore={() => messagesQuery.fetchNextPage()}
@@ -177,11 +224,15 @@ export default function InboxPage() {
           onMarkAllRead={() => { if (!searching) enqueueMarkAll(markAllTargets); }}
           markAllPending={markAllPending(queue, selectedAccountId, selectedFolderId)}
           onDelete={handleDelete}
-          onOpenRail={() => setRailOpen(true)}
+          onOpenRail={(trigger) => {
+            drawerTrigger.current = trigger;
+            setRailOpen(true);
+          }}
         />
       </div>
+      <PaneResizer pane="listWidth" label="Resize message list" panelId="message-list-panel" width={listWidth} max={listMax} />
       <div
-        className={`glass-panel flex-1 overflow-hidden ${
+        className={`glass-panel min-h-0 min-w-0 overflow-hidden ${
           selectedMessageId === null ? "hidden lg:block" : ""
         }`}
       >
@@ -189,10 +240,9 @@ export default function InboxPage() {
           key={selectedMessageId}
           messageId={selectedMessageId}
           onDelete={handleDelete}
-          onBack={() => setSelectedMessageId(null)}
+          onBack={returnToList}
         />
       </div>
-      <ComposeModal />
     </div>
   );
 }

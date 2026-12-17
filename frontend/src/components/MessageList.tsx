@@ -1,12 +1,18 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { MessageSummary } from "../api/types";
 import { MenuIcon } from "./icons";
 import MessageListItem from "./MessageListItem";
 import Skeleton from "./Skeleton";
 
+// Route changes share these offsets until the browser leaves the authenticated session.
+const scrollPositions = new Map<string, number>();
+
 export default function MessageList({
   messages,
+  scopeKey,
+  showAccount,
+  offline,
   selectedId,
   onSelect,
   onLoadMore,
@@ -32,6 +38,9 @@ export default function MessageList({
   onOpenRail,
 }: {
   messages: MessageSummary[];
+  scopeKey: string;
+  showAccount: boolean;
+  offline: boolean;
   selectedId: number | null;
   onSelect: (id: number) => void;
   onLoadMore: () => void;
@@ -54,8 +63,16 @@ export default function MessageList({
   onMarkAllRead: () => void;
   markAllPending: boolean;
   onDelete: (id: number) => void;
-  onOpenRail: () => void;
+  onOpenRail: (trigger: HTMLButtonElement) => void;
 }) {
+  const scrollRef = useRef<HTMLUListElement>(null);
+  const [focusedRow, setFocusedRow] = useState<{ scope: string; id: number } | null>(null);
+  const hasMessages = messages.length > 0;
+  useLayoutEffect(() => {
+    const list = scrollRef.current;
+    if (list && hasMessages) list.scrollTop = scrollPositions.get(scopeKey) ?? 0;
+  }, [scopeKey, hasMessages]);
+
   const sentinelRef = useRef<HTMLLIElement>(null);
 
   useEffect(() => {
@@ -65,14 +82,14 @@ export default function MessageList({
       (entries) => {
         if (entries[0].isIntersecting && hasMore && !checking) onLoadMore();
       },
-      { rootMargin: "200px" }
+      { root: scrollRef.current, rootMargin: "200px" }
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [hasMore, onLoadMore, checking]);
+  }, [hasMessages, hasMore, onLoadMore, checking]);
 
-  // Roving tabindex: the selected row (or the first row) is the single tab stop.
-  const tabbableId = messages.some((m) => m.id === selectedId) ? selectedId : messages[0]?.id;
+  const preferredId = focusedRow?.scope === scopeKey ? focusedRow.id : selectedId;
+  const tabbableId = messages.some((m) => m.id === preferredId) ? preferredId : messages[0]?.id;
 
   function handleListKeyDown(e: React.KeyboardEvent<HTMLUListElement>) {
     const active = document.activeElement;
@@ -109,11 +126,11 @@ export default function MessageList({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="glass-divider flex shrink-0 items-center gap-2 border-b px-4 py-2">
+      <div className="flex shrink-0 items-center gap-2 px-3 pt-2">
         <button
-          onClick={onOpenRail}
+          onClick={(event) => onOpenRail(event.currentTarget)}
           aria-label="Open accounts and folders"
-          className="-ml-1 rounded p-1 text-gray-600 dark:text-gray-300 lg:hidden"
+          className="grid h-11 w-11 shrink-0 place-items-center rounded text-gray-600 dark:text-gray-300 lg:hidden"
         >
           <MenuIcon />
         </button>
@@ -125,11 +142,13 @@ export default function MessageList({
           type="search"
           value={searchQuery}
           onChange={(event) => onSearchQueryChange(event.target.value)}
-          placeholder="Search"
+          placeholder="Search messages"
           maxLength={200}
-          className="input min-w-0 flex-1 py-1.5 text-sm"
+          className="input min-h-11 min-w-0 flex-1 text-sm"
         />
-        <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs text-gray-600 dark:text-gray-300">
+      </div>
+      <div className="glass-divider flex flex-wrap items-center justify-between gap-x-3 border-b px-3 text-sm">
+        <label className="flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 text-xs text-gray-600 dark:text-gray-300">
           <input
             type="checkbox"
             checked={unreadOnly}
@@ -142,20 +161,23 @@ export default function MessageList({
           onClick={onMarkAllRead}
           disabled={!hasUnread || markAllPending || searching}
           aria-describedby="mark-all-scope"
-          className="shrink-0 text-xs font-medium text-indigo-600 hover:text-indigo-800 disabled:cursor-default disabled:text-gray-400 dark:text-indigo-400 dark:hover:text-indigo-300 dark:disabled:text-gray-600"
+          className="min-h-11 shrink-0 text-xs font-medium text-indigo-600 hover:text-indigo-800 disabled:cursor-default disabled:text-gray-400 dark:text-indigo-400 dark:hover:text-indigo-300 dark:disabled:text-gray-600"
         >
           Mark all as read
         </button>
       </div>
-      <p id="mark-all-scope" className="px-4 py-1 text-xs text-gray-600 dark:text-gray-300">
+      <p id="mark-all-scope" className="px-3 pt-2 text-xs [overflow-wrap:anywhere] text-gray-600 dark:text-gray-300">
         {searching ? "Mark all as read is unavailable during search." : bulkScope}
       </p>
-      {searchQuery && canSearchAllFolders && <label className="flex items-center gap-2 px-4 py-2 text-xs text-gray-600 dark:text-gray-300">
-        <input type="checkbox" checked={allFolders} onChange={(event) => onAllFoldersChange(event.target.checked)} />
-        Search all folders
-      </label>}
-      {warning && <p role="alert" className="px-4 py-2 text-xs text-amber-700 dark:text-amber-300">{warning}</p>}
-      {isLoading ? (
+      {searching && canSearchAllFolders && (
+        <label className="flex min-h-11 cursor-pointer items-center gap-2 px-3 text-xs text-gray-600 dark:text-gray-300">
+          <input type="checkbox" checked={allFolders} onChange={(event) => onAllFoldersChange(event.target.checked)} />
+          Search all folders
+        </label>
+      )}
+      {offline && <p role="status" className="px-3 py-2 text-xs">Offline. Showing cached messages.</p>}
+      {warning && <p role="alert" className="max-h-24 overflow-y-auto px-3 py-2 text-xs text-amber-700 dark:text-amber-300">{warning}</p>}
+      {isLoading && !offline ? (
         <div
           aria-label="Loading messages"
           role="status"
@@ -174,12 +196,24 @@ export default function MessageList({
         </div>
       ) : messages.length === 0 ? (
         <div className="flex flex-1 items-center justify-center px-8 text-center text-sm text-gray-600 dark:text-gray-300">
-          {checking ? "Loading messages…" : searchQuery || unreadOnly
-            ? "No messages match these filters."
-            : "No messages yet - accounts sync automatically in the background."}
+          {offline ? "No cached messages in this view." :
+            checking ? "Loading messages…" :
+            warning ? "No messages available from the folders checked." :
+            searching || unreadOnly ? "No messages match these filters." : "No messages in this mailbox."}
         </div>
       ) : (
         <ul
+          ref={scrollRef}
+          onScroll={(event) => {
+            const list = event.currentTarget;
+            if (list.clientHeight === 0) return;
+            scrollPositions.delete(scopeKey);
+            scrollPositions.set(scopeKey, list.scrollTop);
+            if (scrollPositions.size > 20) {
+              const oldest = scrollPositions.keys().next().value;
+              if (oldest !== undefined) scrollPositions.delete(oldest);
+            }
+          }}
           role="list"
           aria-label="Messages"
           onKeyDown={handleListKeyDown}
@@ -189,6 +223,9 @@ export default function MessageList({
             <MessageListItem
               key={m.id}
               message={m}
+              showAccount={showAccount}
+              onFocus={() => setFocusedRow((previous) =>
+                previous?.scope === scopeKey && previous.id === m.id ? previous : { scope: scopeKey, id: m.id })}
               selected={m.id === selectedId}
               tabbable={m.id === tabbableId}
               onClick={() => onSelect(m.id)}
@@ -203,9 +240,9 @@ export default function MessageList({
         role="status"
         aria-label="Mailbox updates"
         aria-atomic="true"
-        className="glass-divider flex h-7 shrink-0 items-center border-t px-4 text-xs text-gray-600 dark:text-gray-300"
+        className={checking && !offline ? "glass-divider flex min-h-7 shrink-0 items-center border-t px-3 text-xs text-gray-600 dark:text-gray-300" : "sr-only"}
       >
-        {checking && <span className="truncate">
+        {checking && !offline && <span className="truncate">
           {searchQuery ? "Searching mail…" : "Checking for messages…"}{progress && ` ${progress}`}
         </span>}
       </div>

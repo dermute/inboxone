@@ -13,7 +13,7 @@ export default function StatusBar() {
   const work = visibleWork(local, server);
   const label = work.length > 0 ? activityLabel(work[0], connections.data?.accounts) : "";
   return (
-    <footer aria-label="Application status" className="glass-divider flex shrink-0 items-center gap-2 border-t px-3 pt-1 text-xs"
+    <footer aria-label="Application status" className="app-status glass-divider flex shrink-0 items-center gap-1.5 border-t px-2 pt-1 text-xs sm:px-3"
       style={{ paddingBottom: "max(0.25rem, env(safe-area-inset-bottom))" }}>
       <ConnectionStatus showLabel={work.length === 0} />
       <div role="status" aria-live="polite" aria-atomic="true" className="flex min-w-0 flex-1 items-center gap-2">
@@ -23,13 +23,13 @@ export default function StatusBar() {
           {work.length > 1 && <span className="shrink-0">+{work.length - 1} more</span>}
         </>}
       </div>
-      <button type="button" className="glass-button shrink-0" disabled={refresh.isPending}
+      <button type="button" className="glass-button shrink-0 px-2 py-1.5 text-xs sm:px-3" disabled={refresh.isPending}
         onClick={() => refresh.mutate(undefined, {
           onError: (error) => toast(error instanceof Error ? error.message : "Could not request refresh"),
         })}>
         Refresh all
       </button>
-      <button type="button" className="glass-button shrink-0" disabled={logout.isPending}
+      <button type="button" className="glass-button shrink-0 px-2 py-1.5 text-xs sm:px-3" disabled={logout.isPending}
         onClick={() => logout.mutate(undefined, {
           onError: () => toast("Could not sign out. Try again."),
         })}>

@@ -14,16 +14,17 @@ attachments are fetched on demand and are not persisted.
   came from.
 - Search subject, sender, and recipients on the mail server, including uncached old
   messages. Search the current view or explicitly include all folders; filter unread mail.
-- Reply to or forward messages from any configured account, from a single aggregated
-  view.
+- Reply or forward with address chips, CC, BCC and basic formatting. The sending account
+  defaults to the account that received the message. The editor keeps the draft open during
+  sending and preserves it when submission fails.
 - Automatically discover every selectable folder, including Sent, Archive, Junk, and
   Trash. Cache recent inbox mail and load older messages in pages when needed.
 - Choose “Include in inbox” folders per account. Combined and account inbox views,
   total unread badges, and new-mail notifications include only those folders.
   Standard `INBOX` folders are included by default.
 - A single app-wide password gate protects the whole UI.
-- Modern three-pane UI (filter rail / message list / reading pane), not an old-school
-  webmail look.
+- Three resizable desktop panes for accounts, messages and reading. Smaller screens use
+  an accounts drawer and show the message list or reader one at a time.
 - Installable as a desktop app in Microsoft Edge and Chrome, with its own window
   and app icon.
 
@@ -70,6 +71,23 @@ attachments are fetched on demand and are not persisted.
    ```
 5. Open `http://localhost:8000`, log in with `APP_PASSWORD`, and add your accounts
    under Settings.
+
+## Inbox appearance and controls
+
+Open **Settings → Appearance** to select a light, dark or system theme and a
+comfortable or compact message list. The browser remembers these preferences and
+the desktop pane widths. Drag either divider to resize it. With a divider
+focused, use the left and right arrow keys to resize, Shift with an arrow key for
+larger steps, or Home and End for the available limits. Double-click the divider
+to restore its default width.
+
+Open a message's header details for the full sender, recipients and CC. Remote
+images require permission for each message. In the message list, use the arrow
+keys to move between messages and Enter to open the focused message.
+
+Drafts stay in memory while the editor is open. The editor asks before
+discarding changes, and the browser can warn before reloading or leaving with
+an edited draft.
 
 ## Install as a Windows app
 
@@ -349,13 +367,13 @@ and an isolated SQLite database, including reconnects, IDLE fallback, UIDVALIDIT
 visibility leases, event ordering, request merging, and account lifecycle changes.
 
 The browser smoke test uses the production build and a local fake API with
-synthetic messages. Set `CHROMIUM_PATH`
-if using a system Chromium, and `PLAYWRIGHT_MODULE` if the package is installed
-outside the frontend. This checks live messages/counts, notification history suppression,
-reconnection, activity lifetimes and foreground priority, status colors, retry controls,
-Settings, and the mobile status bar and dialog. It also checks sign-in, session
-expiry, sign-out, external request blocking, reply and forward behavior, partial
-SMTP acceptance, and delete undo using synthetic messages.
+synthetic messages. Set `CHROMIUM_PATH` when using a system Chromium and
+`PLAYWRIGHT_MODULE` when Playwright is installed outside the frontend. The
+suite covers sync, reconnects, status and retry controls, session boundaries,
+external request blocking, offline reading, sending outcomes and delete undo.
+It exercises light and dark themes at six desktop, tablet and phone sizes,
+including keyboard and touch navigation. Set `INBOX_SCREENSHOTS` to a
+directory to save screenshots for visual review.
 
 CI runs these checks on pull requests, pushes to main and weekly. The image
 build pulls current base images and bypasses the build cache. Only successful

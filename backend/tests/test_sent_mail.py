@@ -153,6 +153,30 @@ async def test_send_saves_copy_in_sending_account(api, mailbox, action, switch_a
 
 
 @pytest.mark.asyncio
+async def test_bcc_is_in_smtp_envelope_but_absent_from_transmitted_mime(api, mailbox, monkeypatch):
+    smtp = smtp_client.aiosmtplib.SMTP
+    sendmail = AsyncMock(return_value=({}, "Queued"))
+    monkeypatch.setattr(smtp_client, "send_basic_auth", mailbox.send_basic_auth)
+    monkeypatch.setattr(smtp, "__aenter__", AsyncMock())
+    monkeypatch.setattr(smtp, "__aexit__", AsyncMock())
+    monkeypatch.setattr(smtp, "_ehlo_or_helo_if_needed", AsyncMock())
+    monkeypatch.setattr(smtp, "sendmail", sendmail)
+
+    response = await send_message(api, "reply")
+
+    assert response.status_code == 200
+    assert response.json()["sent"] is True
+    sendmail.assert_awaited_once()
+    sender, recipients, wire = sendmail.call_args.args
+    assert sender == api.accounts[0].smtp_username
+    assert set(recipients) == {"recipient@example.com", "cc@example.com", "hidden@example.com"}
+    assert BytesParser(policy=default).parsebytes(wire)["Bcc"] is None
+    assert b"hidden@example.com" not in wire
+    saved = BytesParser(policy=default).parsebytes(mailbox.client.append.call_args.args[1])
+    assert saved["Bcc"] == "hidden@example.com"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["reply", "forward"])
 async def test_save_failure_reports_success_with_warning(api, mailbox, action):
     mailbox.client.append.side_effect = RuntimeError("Quota exceeded")

@@ -62,7 +62,7 @@ const account = { id: 1, name: "Test mail", color: "#4F46E5", protocol: "imap_ba
     { id: 2, imap_path: "Archive", display_name: "Archive", is_inbox: false, unread_count: 0 },
     { id: 4, imap_path: "History", display_name: "History", is_inbox: false, unread_count: 0 },
   ] };
-const secondAccount = { ...account, id: 2, name: "Other mail", folders: [
+const secondAccount = { ...account, id: 2, name: "Other mail", color: "#0f766e", folders: [
   { id: 3, imap_path: "INBOX", display_name: "Other Inbox", is_inbox: true, unread_count: 0 },
 ] };
 const accounts = [account, secondAccount];
@@ -240,7 +240,7 @@ const server = http.createServer(async (req, res) => {
     const item = [...items, ancient, older].find((message) => message.id === id);
     if (url.searchParams.get("mark_seen") !== "false") item.is_seen = true;
     body = { ...item, text_body: "Message body", html_body: null,
-      attachments: [{ part_index: "1", filename: "test.txt" }], references: null };
+      attachments: [{ part_index: "1", filename: "test.txt" }], references: null, ...item };
     if (id === 80 || id === 81) Object.assign(body, {
       reply_to: id === 80 ? ["reply@example.test"] : [],
       from_name: '<img src="https://tracker.invalid/name">',
@@ -292,8 +292,7 @@ async function checkMailPrivacy(page) {
   assert.equal(await frame.locator("a").first().getAttribute("rel"), "noopener noreferrer");
   assert.equal(await frame.locator("a[href]").count(), 1);
   await button("Reply").click();
-  await page.waitForFunction(() => document.querySelector("#compose-to")?.value === "reply@example.test");
-  assert.equal(await page.locator("#compose-to").inputValue(), "reply@example.test");
+  await button("Remove reply@example.test").waitFor();
   assert.match(await page.locator(".ProseMirror").innerText(), /<img src/);
   await button("Cancel").click();
   await button("Forward").click();
@@ -303,7 +302,7 @@ async function checkMailPrivacy(page) {
   submission = { sent: false, warning: null, rejected_recipients: ["blocked@example.test"] };
   await button("Send").click();
   await page.getByText(/rejected every recipient/).waitFor();
-  await to.fill("good@example.test, blocked@example.test");
+  await to.fill("good@example.test");
   submission = { ...submission, sent: true, warning: "Sent copy failed" };
   await button("Send").click();
   await page.getByText("Sent copy failed").waitFor();
@@ -316,8 +315,7 @@ async function checkMailPrivacy(page) {
   await open("Second newsletter");
   await button("Load external images").waitFor();
   await button("Reply").click();
-  await page.waitForFunction(() => document.querySelector("#compose-to")?.value === "sender@example.test");
-  assert.equal(await to.inputValue(), "sender@example.test");
+  await button("Remove sender@example.test").waitFor();
   assert.deepEqual(external, ["https://tracker.invalid/80"]);
   authenticated = false;
   for (const stream of streams) stream.write("event: session-ended\ndata: {}\n\n");
@@ -348,6 +346,105 @@ async function checkMailPrivacy(page) {
   console.log("Browser checks passed for privacy, reply, forward, refusals, session expiry and logout.");
 }
 
+async function checkReading({ browser, base, setItems, makeMessage }) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  const page = await context.newPage();
+  const subject = "Quarterly report " + "LongReference".repeat(12);
+  const address = "long-address".repeat(12) + "@example.test";
+  const filename = "Finance-Reconciliation".repeat(9) + ".csv";
+  const featured = {
+    ...makeMessage(4910, subject, 3, 2), from_addr: address,
+    to_addrs: ["operations@example.test"], cc_addrs: ["finance@example.test"],
+    snippet: "   ", attachments: [{ part_index: "1", filename, size: 1536 }], has_attachments: true,
+  };
+  const many = Array.from({ length: 110 }, (_, index) => ({
+    ...makeMessage(4800 + index, `Mailbox message ${index + 1}`),
+    date_sent: new Date(Date.UTC(2025, 0, index + 1)).toISOString(),
+  })).reverse();
+  try {
+    setItems([]);
+    await page.goto(base + "/inbox");
+    await page.getByText("No messages in this mailbox.", { exact: true }).waitFor();
+    setItems([featured, ...many]);
+    event("folder", { folder_id: 3, account_id: 2 });
+    event("folder");
+    const list = page.getByRole("list", { name: "Messages" });
+    const row = list.getByRole("button", { name: /Quarterly report/ });
+    await row.waitFor();
+    assert.match(await row.innerText(), /Other mail/);
+    assert.equal(await row.locator(".message-snippet").count(), 0);
+
+    const target = list.locator("[data-msg-row='4850']");
+    await target.scrollIntoViewIfNeeded();
+    await target.focus();
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await page.locator(":focus").getAttribute("data-msg-row"), "4849");
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await page.locator(":focus").getAttribute("aria-label"), "Delete message");
+    await page.keyboard.press("ArrowLeft");
+    const position = await list.evaluate((element) => element.scrollTop);
+    assert(position > 0);
+    const refresh = page.waitForResponse((response) =>
+      /\/api\/mailbox-queries\/\d+\?page=0$/.test(response.url()) && response.request().method() === "GET");
+    event("folder");
+    await refresh;
+    assert(Math.abs(await list.evaluate((element) => element.scrollTop) - position) < 10, "refresh preserves list scroll");
+    await page.keyboard.press("Enter");
+    await page.getByRole("heading", { name: "Mailbox message 50", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Back to message list" }).tap();
+    await list.waitFor();
+    assert(Math.abs(await list.evaluate((element) => element.scrollTop) - position) < 10, "mobile Back preserves list scroll");
+
+    await page.getByRole("button", { name: "Open accounts and folders" }).tap();
+    await page.getByRole("button", { name: "Other mail", exact: true }).tap();
+    await row.waitFor();
+    await page.getByRole("button", { name: "Open accounts and folders" }).tap();
+    await page.getByRole("button", { name: /^All inboxes/ }).tap();
+    await target.waitFor();
+    assert(Math.abs(await list.evaluate((element) => element.scrollTop) - position) < 10, "mailbox switch restores list scroll");
+
+    await row.tap();
+    await page.getByRole("heading", { name: subject, exact: true }).waitFor();
+    const details = page.locator("summary").filter({ hasText: "Message details" });
+    assert.equal(await page.getByText("finance@example.test", { exact: true }).isVisible(), false);
+    await details.tap();
+    await page.getByText("finance@example.test", { exact: true }).waitFor();
+    await page.getByText("operations@example.test", { exact: true }).waitFor();
+    await details.tap();
+    await page.getByText("Attachments (1)", { exact: true }).tap();
+    await page.getByRole("link", { name: new RegExp(filename) }).getByText("1.5 KiB").waitFor();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "long headers stay in the mobile viewport");
+    await page.getByRole("button", { name: "Back to message list" }).tap();
+
+    failedQuery = true;
+    event("folder");
+    await page.getByRole("alert").filter({ hasText: "Results are incomplete" }).waitFor();
+    await row.waitFor();
+    failedQuery = false;
+    await context.setOffline(true);
+    await page.getByText("Offline. Showing cached messages.", { exact: true }).waitFor();
+    await row.tap();
+    await page.getByRole("heading", { name: subject, exact: true }).waitFor();
+    await page.frameLocator('iframe[title="message-body"]').getByText("Message body").waitFor();
+  } finally {
+    failedQuery = false;
+    await context.close();
+  }
+  console.log("Browser checks passed for empty and large mailboxes, scroll restoration, touch, keyboard, long headers, provider errors and offline reading.");
+}
+
+async function checkPhaseThree(browser) {
+  const fixture = {
+    browser,
+    base: "http://127.0.0.1:" + server.address().port,
+    setItems: (messages) => { items = messages; updateUnreadCounts(); },
+    makeMessage: summary,
+  };
+  await checkReading(fixture);
+  await require("./verify-layout.cjs")(fixture);
+  await require("./verify-composer.cjs")(fixture);
+}
+
 (async () => {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH,
@@ -368,6 +465,10 @@ async function checkMailPrivacy(page) {
   });
   const count = (value) => calls.filter((call) => call === value).length;
   try {
+    if (process.argv.includes("--phase3")) {
+      await checkPhaseThree(browser);
+      return;
+    }
     await checkMailPrivacy(page);
     assert.deepEqual(errors, []);
     if (process.argv.includes("--phase1")) return;
@@ -449,6 +550,7 @@ async function checkMailPrivacy(page) {
     assert.equal(count("GET /api/messages/1?mark_seen=false"), bodyFetches, "reopening uses the cached body");
 
     release = hold("GET", "/api/messages/1/attachments/1");
+    await page.getByText("Attachments (1)", { exact: true }).click();
     await page.getByRole("link", { name: "test.txt" }).click();
     await footer.getByText("Downloading attachment…", { exact: true }).waitFor();
     release();
@@ -714,6 +816,7 @@ async function checkMailPrivacy(page) {
     await paneDelete;
     assert(!items.some(({ id }) => id === 36), "the pane deletes a message removed from the unread list");
 
+    await checkPhaseThree(browser);
     assert.deepEqual(errors, []);
     console.log("Browser smoke passed: live sync, mailbox search, cached bodies, optimistic flags and deletes, Undo, partial mark-all, notifications, sending, attachments, reconnects, Settings and mobile.");
   } catch (error) {

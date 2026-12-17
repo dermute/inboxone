@@ -36,14 +36,14 @@ export default function ConnectionStatus({ showLabel = false }: { showLabel?: bo
   return (
     <Dialog.Root>
       <Dialog.Trigger asChild>
-        <button className="glass-hover flex items-center gap-2 rounded-full p-2 text-xs"
+        <button className="glass-hover flex items-center gap-2 rounded-lg px-1.5 py-2 text-xs"
           title={label} aria-label={`Connection status: ${label}`}>
-          <span className={`h-2.5 w-2.5 rounded-full ${colors[health]}`} />
-          <span className={showLabel ? "" : "sr-only"}>{label}</span>
+          <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${colors[health]}`} />
+          <span className={showLabel ? "text-left leading-tight" : "sr-only"}>{label}</span>
         </button>
       </Dialog.Trigger>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm" />
+        <Dialog.Overlay className="fixed inset-0 z-50 drawer-overlay" />
         <Dialog.Content className="glass-panel fixed left-1/2 top-1/2 z-50 max-h-[85dvh] w-[min(95vw,40rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto p-6">
           <div className="flex items-center justify-between gap-3">
             <Dialog.Title className="text-lg font-semibold">Connection status</Dialog.Title>
@@ -52,7 +52,7 @@ export default function ConnectionStatus({ showLabel = false }: { showLabel?: bo
           <Dialog.Description className="my-3 text-sm">
             {label}. Scheduled refreshes run every {intervalLabel}.
           </Dialog.Description>
-          {!connected && <p className="mb-3 text-sm text-yellow-600">Live updates disconnected. Cached mail checks every 60 seconds; activity checks every 2 seconds while visible. Server refreshes run every {intervalLabel}.</p>}
+          {!connected && <p className="mb-3 text-sm text-amber-800 dark:text-amber-300">Live updates disconnected. Cached mail checks every 60 seconds; activity checks every 2 seconds while visible. Server refreshes run every {intervalLabel}.</p>}
           {work.length > 0 && <section aria-label="Ongoing activity" className="glass-card mb-3 p-3 text-sm">
             <h2 className="mb-2 font-semibold">Ongoing activity</h2>
             <ul className="space-y-1">{work.map((item) => <li key={item.id}>
@@ -85,7 +85,7 @@ export default function ConnectionStatus({ showLabel = false }: { showLabel?: bo
                     <div key={folder.folder_id} className="glass-divider border-t pt-2">
                       <p>{folder.name} · {folder.state} · {folder.mode === "idle" ? "IMAP IDLE" : folder.mode === "polling" ? `${intervalLabel} polling fallback` : "Scheduled refresh"}</p>
                       <p className="text-xs">Last successful sync: {date(folder.last_success)}</p>
-                      {(folder.sync_error || folder.error) && <p className="text-xs text-red-600">{folder.sync_error || folder.error} · {date(folder.sync_error_at || folder.error_at)}</p>}
+                      {(folder.sync_error || folder.error) && <p className="text-xs text-red-700 dark:text-red-300">{folder.sync_error || folder.error} · {date(folder.sync_error_at || folder.error_at)}</p>}
                       {folder.next_retry && <p className="text-xs">Next connection attempt: {date(folder.next_retry)}</p>}
                     </div>
                   ))}

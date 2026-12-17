@@ -174,6 +174,8 @@ export function useMessage(id: number | null) {
 export function useReply() {
   const queryClient = useQueryClient();
   return useMutation({
+    gcTime: 0,
+    networkMode: "always",
     mutationFn: ({
       id,
       accountId,
@@ -202,13 +204,17 @@ export function useReply() {
         subject,
         body_html: bodyHtml,
       }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: mailKeys.messages }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: mailKeys.messages });
+    },
   });
 }
 
 export function useForward() {
   const queryClient = useQueryClient();
   return useMutation({
+    gcTime: 0,
+    networkMode: "always",
     mutationFn: ({
       id,
       accountId,
@@ -237,6 +243,8 @@ export function useForward() {
         subject,
         body_html: bodyHtml,
       }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: mailKeys.messages }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: mailKeys.messages });
+    },
   });
 }
