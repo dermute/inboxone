@@ -1,27 +1,24 @@
+import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import * as Dialog from "@radix-ui/react-dialog";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import { useAccounts } from "../api/useAccounts";
+import { useProjectedAccounts } from "../api/useAccounts";
 import { api } from "../api/client";
-import { ApiError } from "../api/client";
-import { useDeleteMessage, useMarkAllRead, useMessages, useUpdateFlags } from "../api/useMessages";
+import { cachedMessageSummary, useMessages } from "../api/useMessages";
+import type { MessageDetail, MessageListPage, MessageSummary } from "../api/types";
 import AccountFilterRail from "../components/AccountFilterRail";
 import ComposeModal from "../components/ComposeModal";
 import MessageList from "../components/MessageList";
 import MessageReadingPane from "../components/MessageReadingPane";
+import { enqueueDelete, enqueueMarkAll, enqueueSeen, hasUnreadIntent, markAllPending, projectMessages, useMailQueue } from "../store/mailQueue";
 import { toast } from "../store/toastStore";
 import { useUiStore } from "../store/uiStore";
 
-// The API delete moves the message to the server's Trash, which we can't undo
-// from here - so "delete" only hides the message locally for a grace period
-// and the actual API call happens once the undo window has passed.
-const UNDO_WINDOW_MS = 5000;
-// The API call fires slightly after the toast disappears, so a click on Undo
-// at the last moment never races a delete that is already in flight.
-const DELETE_COMMIT_MS = 5300;
-
 export default function InboxPage() {
-  const { data: accounts } = useAccounts();
+  const projectedAccounts = useProjectedAccounts();
+  const accounts = projectedAccounts ?? [];
+  const queue = useMailQueue();
+  const cache = useQueryClient();
   const selectedAccountId = useUiStore((s) => s.selectedAccountId);
   const setSelectedAccountId = useUiStore((s) => s.setSelectedAccountId);
   const selectedFolderId = useUiStore((s) => s.selectedFolderId);
@@ -56,84 +53,72 @@ export default function InboxPage() {
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
 
-  const messagesQuery = useMessages({
+  const filters = useMemo(() => ({
     accountId: selectedAccountId,
     folderId: selectedFolderId,
     unreadOnly,
     search: debouncedSearch,
     allFolders: allFolders && debouncedSearch.length > 0,
-  });
-  const updateFlags = useUpdateFlags();
-  const markAllRead = useMarkAllRead();
-  const deleteMessage = useDeleteMessage();
-  const [pendingDeleteIds, setPendingDeleteIds] = useState<ReadonlySet<number>>(new Set());
-  const deleteTimers = useRef(new Map<number, number>());
+  }), [selectedAccountId, selectedFolderId, unreadOnly, debouncedSearch, allFolders]);
+  const messagesQuery = useMessages(filters);
   const [railOpen, setRailOpen] = useState(false);
 
-  const messages = useMemo(
-    () => {
-      const seen = new Set<number>();
-      return (messagesQuery.data?.pages.flatMap((p) => p.items) ?? []).filter((message) => {
-        if (pendingDeleteIds.has(message.id) || (unreadOnly && message.is_seen) || seen.has(message.id)) return false;
-        seen.add(message.id);
-        return true;
+  const messages = useMemo(() => {
+    const byId = new Map<number, MessageSummary>();
+    for (const page of messagesQuery.data?.pages ?? []) {
+      for (const message of page.items) {
+        if (!byId.has(message.id)) byId.set(message.id, message);
+      }
+    }
+    const previousSize = byId.size;
+    if (filters.unreadOnly) {
+      const unfiltered = { ...filters, unreadOnly: false };
+      const snapshots = cache.getQueriesData<InfiniteData<MessageListPage>>({
+        queryKey: ["mailbox-pages", unfiltered],
       });
-    },
-    [messagesQuery.data, pendingDeleteIds, unreadOnly]
-  );
+      const local = cache.getQueryData<InfiniteData<MessageListPage>>(["messages", unfiltered]);
+      for (const data of [...snapshots.map(([, data]) => data), local]) {
+        for (const page of data?.pages ?? []) {
+          for (const message of page.items) {
+            if (!byId.has(message.id) && hasUnreadIntent(message, queue)) byId.set(message.id, message);
+          }
+        }
+      }
+    }
+    const projected = projectMessages(Array.from(byId.values()), queue)
+      .filter((message) => !filters.unreadOnly || !message.is_seen);
+    if (byId.size !== previousSize) projected.sort((a, b) =>
+      (b.date_sent ?? "").localeCompare(a.date_sent ?? "") || b.id - a.id);
+    return projected;
+  }, [cache, filters, messagesQuery.data, queue]);
+  const markAllTargets = accounts.flatMap((account) => {
+    if (!account.is_active || (selectedAccountId !== null && account.id !== selectedAccountId)) return [];
+    const folderIds = account.folders.filter((folder) =>
+      selectedFolderId === null ? folder.is_inbox : folder.id === selectedFolderId
+    ).map((folder) => folder.id);
+    return folderIds.length ? [{ accountId: account.id, folderId: selectedFolderId, folderIds }] : [];
+  });
+  const targetFolderIds = new Set(markAllTargets.flatMap((target) => target.folderIds));
   useEffect(() => {
-    if (selectedFolderId !== null && accounts && !accounts.some((account) =>
+    if (selectedFolderId !== null && projectedAccounts && !projectedAccounts.some((account) =>
       account.folders.some((folder) => folder.id === selectedFolderId))) {
       setSelectedFolderId(null);
       setSelectedMessageId(null);
     }
-  }, [accounts, selectedFolderId, setSelectedFolderId, setSelectedMessageId]);
+  }, [projectedAccounts, selectedFolderId, setSelectedFolderId, setSelectedMessageId]);
 
-  function removePending(id: number) {
-    setPendingDeleteIds((prev) => {
-      const next = new Set(prev);
-      next.delete(id);
-      return next;
-    });
-  }
-
-  function handleDelete(id: number) {
-    if (deleteTimers.current.has(id)) return;
-    setPendingDeleteIds((prev) => new Set(prev).add(id));
+  function handleDelete(messageOrId: MessageDetail | number) {
+    const id = typeof messageOrId === "number" ? messageOrId : messageOrId.id;
+    const message = cachedMessageSummary(cache, id) ??
+      (typeof messageOrId === "number" ? messages.find((item) => item.id === id) : messageOrId);
+    if (!message) return;
+    enqueueDelete(message);
     if (selectedMessageId === id) setSelectedMessageId(null);
-    deleteTimers.current.set(
-      id,
-      window.setTimeout(() => commitDelete(id), DELETE_COMMIT_MS)
-    );
-    toast("Message deleted", {
-      actionLabel: "Undo",
-      onAction: () => undoDelete(id),
-      duration: UNDO_WINDOW_MS,
-    });
-  }
-
-  function undoDelete(id: number) {
-    const timer = deleteTimers.current.get(id);
-    if (timer !== undefined) window.clearTimeout(timer);
-    deleteTimers.current.delete(id);
-    removePending(id);
-  }
-
-  async function commitDelete(id: number) {
-    deleteTimers.current.delete(id);
-    try {
-      await deleteMessage.mutateAsync(id);
-      if (useUiStore.getState().selectedMessageId === id) setSelectedMessageId(null);
-    } catch (err) {
-      toast(err instanceof ApiError ? err.message : "Failed to delete message");
-    } finally {
-      removePending(id);
-    }
   }
 
   const rail = (
     <AccountFilterRail
-      accounts={accounts ?? []}
+      accounts={accounts}
       selectedAccountId={selectedAccountId}
       selectedFolderId={selectedFolderId}
       onSelect={selectAccount}
@@ -176,9 +161,8 @@ export default function InboxPage() {
           warning={messagesQuery.warning}
           allFolders={allFolders}
           onAllFoldersChange={setAllFolders}
-          hasUnread={(accounts ?? []).filter((account) => selectedAccountId == null || account.id === selectedAccountId)
-            .some((account) => account.folders.some((folder) =>
-              (selectedFolderId != null ? folder.id === selectedFolderId : folder.is_inbox) && folder.unread_count > 0))}
+          hasUnread={accounts.some((account) => account.folders.some((folder) =>
+            targetFolderIds.has(folder.id) && folder.unread_count > 0))}
           searchQuery={searchQuery}
           onSearchQueryChange={(query) => {
             setSearchQuery(query);
@@ -189,11 +173,12 @@ export default function InboxPage() {
             setUnreadOnly(enabled);
             setSelectedMessageId(null);
           }}
-          onMarkRead={(id, seen) => updateFlags.mutate({ id, seen })}
-          onMarkAllRead={() =>
-            markAllRead.mutate({ accountId: selectedAccountId, folderId: selectedFolderId })
-          }
-          markAllPending={markAllRead.isPending}
+          onMarkRead={(id, seen) => {
+            const message = cachedMessageSummary(cache, id) ?? messages.find((item) => item.id === id);
+            if (message) enqueueSeen(message, seen);
+          }}
+          onMarkAllRead={() => enqueueMarkAll(markAllTargets)}
+          markAllPending={markAllPending(queue, selectedAccountId, selectedFolderId)}
           onDelete={handleDelete}
           onOpenRail={() => setRailOpen(true)}
         />

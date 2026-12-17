@@ -1,7 +1,8 @@
 import json
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class MessageOut(BaseModel):
@@ -78,6 +79,41 @@ class MessageDetail(BaseModel):
 class FlagsUpdate(BaseModel):
     seen: bool | None = None
     flagged: bool | None = None
+
+
+class BatchSeenAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: int = Field(gt=0)
+    seen: bool
+
+
+class BatchDeleteAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: int = Field(gt=0)
+    delete: Literal[True]
+
+
+class MessageBatchRequest(BaseModel):
+    account_id: int = Field(gt=0)
+    actions: list[BatchSeenAction | BatchDeleteAction] = Field(min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def distinct_ids(self):
+        if len({action.id for action in self.actions}) != len(self.actions):
+            raise ValueError("Message IDs must be distinct")
+        return self
+
+
+class MessageBatchFailure(BaseModel):
+    id: int
+    error: str
+
+
+class MessageBatchResult(BaseModel):
+    succeeded: list[int]
+    failed: list[MessageBatchFailure]
 
 
 class OutgoingMessageRequest(BaseModel):

@@ -14,11 +14,15 @@ from sqlalchemy.orm import selectinload
 from app.core import activity
 from app.core.security import require_session
 from app.db.models import Account, Folder, Message, Protocol
-from app.db.session import DBSession
+from app.db.session import DBSession, async_session_factory
 from app.schemas.message import (
     AttachmentMeta,
+    BatchSeenAction,
     FlagsUpdate,
     ForwardRequest,
+    MessageBatchFailure,
+    MessageBatchRequest,
+    MessageBatchResult,
     MessageDetail,
     MessageListPage,
     MessageOut,
@@ -27,6 +31,7 @@ from app.schemas.message import (
 from app.services import graph_client, imap_client, imap_sync, mail_parser, outgoing_mail
 from app.services.account_connection import get_graph_token, open_imap_connection
 from app.sync import live, worker
+from app.sync.requests import request_sync
 
 logger = logging.getLogger(__name__)
 
@@ -130,12 +135,7 @@ async def mark_all_read(
     account_id: int | None = None,
     folder_id: int | None = None,
 ) -> dict:
-    query = (
-        select(Folder)
-        .join(Account)
-        .where(Account.is_active.is_(True))
-        .options(selectinload(Folder.account))
-    )
+    query = select(Folder.account_id, Folder.id).join(Account).where(Account.is_active.is_(True))
     if account_id is not None:
         query = query.where(Folder.account_id == account_id)
     query = (
@@ -143,52 +143,246 @@ async def mark_all_read(
         if folder_id is not None
         else query.where(Folder.is_inbox.is_(True))
     )
-    by_account: dict[int, list[Folder]] = {}
-    for folder in (await db.scalars(query)).all():
-        by_account.setdefault(folder.account_id, []).append(folder)
+    by_account: dict[int, list[int]] = {}
+    for aid, fid in (await db.execute(query.order_by(Folder.id))).all():
+        by_account.setdefault(aid, []).append(fid)
     await db.commit()
-    updated, failed = 0, []
-    for aid, targets in by_account.items():
-        client = None
-        async with worker._account_locks.setdefault(aid, asyncio.Lock()):
-            with activity.track("Marking messages as read…", kind="flags", account_id=aid):
-                try:
-                    client = await open_imap_connection(db, targets[0].account)
-                    for folder in targets:
-                        try:
-                            info = await asyncio.to_thread(
-                                client.select_folder, folder.imap_path, readonly=False
-                            )
-                            await worker.reset_validity(db, folder, info[b"UIDVALIDITY"])
-                            uids = list(await asyncio.to_thread(client.search, ["UNSEEN"]))
-                            for offset in range(0, len(uids), 500):
-                                await asyncio.to_thread(
-                                    client.add_flags, uids[offset : offset + 500], [b"\\Seen"]
-                                )
-                            await db.execute(
-                                update(Message)
-                                .where(Message.folder_id == folder.id)
-                                .values(is_seen=True)
-                            )
-                            folder.unread_messages = 0
-                            updated += len(uids)
-                            await db.commit()
-                            live.publish(
-                                "folder", account_id=aid, folder_id=folder.id, flags_only=True
-                            )
-                        except Exception:
-                            logger.exception("Bulk read failed for folder %s", folder.id)
-                            failed.append(folder.id)
-                            await db.rollback()
-                            for target in targets:
-                                await db.refresh(target)
-                except Exception:
-                    logger.exception("Bulk read connection failed for account %s", aid)
-                    failed.extend(folder.id for folder in targets if folder.id not in failed)
-                finally:
-                    if client is not None:
-                        await asyncio.to_thread(client.logout)
+    results = await asyncio.gather(
+        *(_mark_account_read(aid, ids) for aid, ids in by_account.items())
+    )
+    updated = sum(count for count, _ in results)
+    failed = [fid for _, failures in results for fid in failures]
     return {"updated": updated, **({"failed_folders": failed} if failed else {})}
+
+
+async def _logout(client) -> None:
+    try:
+        await asyncio.to_thread(client.logout)
+    except Exception:
+        logger.exception("IMAP logout failed")
+
+
+async def _mark_account_read(aid: int, folder_ids: list[int]) -> tuple[int, list[int]]:
+    updated, failed = 0, []
+    async with (
+        worker._account_locks.setdefault(aid, asyncio.Lock()),
+        worker._sync_semaphore,
+        async_session_factory() as db,
+    ):
+        with activity.track("Marking messages as read…", kind="flags", account_id=aid):
+            try:
+                account = await db.get(Account, aid)
+                if account is None or not account.is_active:
+                    return 0, folder_ids
+                await db.commit()
+                client = await open_imap_connection(db, account)
+            except Exception:
+                logger.exception("Bulk read connection failed for account %s", aid)
+                return 0, folder_ids
+            try:
+                for fid in folder_ids:
+                    try:
+                        folder = await db.get(Folder, fid)
+                        if folder is None or folder.account_id != aid:
+                            failed.append(fid)
+                            continue
+                        await db.commit()
+                        info = await asyncio.to_thread(
+                            client.select_folder, folder.imap_path, readonly=False
+                        )
+                        uids = list(await asyncio.to_thread(client.search, ["UNSEEN"]))
+                        for offset in range(0, len(uids), 500):
+                            await asyncio.to_thread(
+                                client.add_flags, uids[offset : offset + 500], [b"\\Seen"]
+                            )
+                        await worker.reset_validity(db, folder, info[b"UIDVALIDITY"])
+                        await db.execute(
+                            update(Message).where(Message.folder_id == fid).values(is_seen=True)
+                        )
+                        folder.unread_messages = 0
+                        await db.commit()
+                        updated += len(uids)
+                        live.publish(
+                            "folder",
+                            account_id=aid,
+                            folder_id=fid,
+                            flags_only=True,
+                            removed_only=True,
+                        )
+                    except Exception:
+                        logger.exception("Bulk read failed for folder %s", fid)
+                        failed.append(fid)
+                        await db.rollback()
+            finally:
+                await _logout(client)
+    if failed:
+        request_sync(aid, set(failed), False)
+    return updated, failed
+
+
+@router.post("/batch", response_model=MessageBatchResult)
+async def batch_messages(payload: MessageBatchRequest, db: DBSession) -> MessageBatchResult:
+    aid = payload.account_id
+    actions = {
+        action.id: action.seen if isinstance(action, BatchSeenAction) else None
+        for action in payload.actions
+    }
+    errors = dict.fromkeys(actions, "Message not found on this account")
+    reconcile = set()
+    async with worker._account_locks.setdefault(aid, asyncio.Lock()):
+        account = await db.get(Account, aid)
+        if account is not None and account.is_active:
+            folders: dict[tuple[int, str], list[tuple[int, int, int]]] = {}
+            rows = await db.execute(
+                select(Message.id, Message.uid, Message.uidvalidity, Folder.id, Folder.imap_path)
+                .join(Folder)
+                .where(Message.account_id == aid, Folder.account_id == aid, Message.id.in_(actions))
+            )
+            for mid, uid, validity, fid, path in rows:
+                folders.setdefault((fid, path), []).append((mid, uid, validity))
+                errors[mid] = "Could not update message on the mail server"
+            await db.commit()
+            if folders:
+                with activity.track("Updating selected messages…", kind="flags", account_id=aid):
+                    reconcile = await _apply_batch(db, account, folders, actions, errors)
+    if reconcile:
+        request_sync(aid, reconcile, False)
+    return MessageBatchResult(
+        succeeded=[mid for mid in actions if mid not in errors],
+        failed=[MessageBatchFailure(id=mid, error=errors[mid]) for mid in actions if mid in errors],
+    )
+
+
+async def _apply_batch(
+    db: AsyncSession,
+    account: Account,
+    folders: dict[tuple[int, str], list[tuple[int, int, int]]],
+    actions: dict[int, bool | None],
+    errors: dict[int, str],
+) -> set[int]:
+    aid = account.id
+    reconcile = set()
+    try:
+        client = await open_imap_connection(db, account)
+    except Exception:
+        logger.exception("Batch connection failed for account %s", aid)
+        return reconcile
+    try:
+        trash_path = None
+        trash_id = None
+        if any(actions[mid] is None for rows in folders.values() for mid, _, _ in rows):
+            try:
+                trash_path = await asyncio.to_thread(imap_client.find_trash_folder, client)
+            except Exception:
+                logger.exception("Trash discovery failed for account %s", aid)
+            if trash_path is not None:
+                trash_id = await db.scalar(
+                    select(Folder.id).where(
+                        Folder.account_id == aid, Folder.imap_path == trash_path
+                    )
+                )
+                await db.commit()
+        for (fid, path), rows in folders.items():
+            groups: dict[bool | None, dict[int, int]] = {}
+            try:
+                info = await asyncio.to_thread(client.select_folder, path, readonly=False)
+                matching = {
+                    mid: uid for mid, uid, validity in rows if info[b"UIDVALIDITY"] == validity
+                }
+                present = await asyncio.to_thread(
+                    imap_client.fetch_flags, client, path, list(matching.values()), selected=True
+                )
+                for mid, _, _ in rows:
+                    uid = matching.get(mid)
+                    if uid in present:
+                        groups.setdefault(actions[mid], {})[mid] = uid
+                    else:
+                        errors[mid] = "Message no longer exists on the mail server"
+                        reconcile.add(fid)
+            except Exception:
+                logger.exception("Batch selection failed for folder %s", fid)
+                continue
+            completed = {}
+            for seen, targets in groups.items():
+                uids = list(targets.values())
+                if seen is None and (trash_path is None or trash_path == path):
+                    error = "Message is already in Trash" if trash_path else "No Trash folder found"
+                    errors.update(dict.fromkeys(targets, error))
+                    continue
+                try:
+                    if seen is None:
+                        await asyncio.to_thread(
+                            imap_client.move_selected_to_trash, client, uids, trash_path
+                        )
+                    else:
+                        change = client.add_flags if seen else client.remove_flags
+                        await asyncio.to_thread(change, uids, [b"\\Seen"])
+                except Exception:
+                    logger.exception("Batch mutation failed for folder %s", fid)
+                    reconcile.add(fid)
+                    if seen is None and trash_id is not None:
+                        reconcile.add(trash_id)
+                    continue
+                completed[seen] = list(targets)
+                for mid in targets:
+                    del errors[mid]
+            if completed:
+                cached = await _cache_batch(db, client, aid, fid, path, trash_path, completed)
+                if not cached:
+                    reconcile.add(fid)
+                    if None in completed and trash_id is not None:
+                        reconcile.add(trash_id)
+    finally:
+        await _logout(client)
+    return reconcile
+
+
+async def _cache_batch(
+    db: AsyncSession,
+    client,
+    aid: int,
+    fid: int,
+    path: str,
+    trash_path: str | None,
+    completed: dict[bool | None, list[int]],
+) -> bool:
+    paths = [path]
+    moved = None in completed
+    if moved and trash_path is not None:
+        paths.append(trash_path)
+    statuses = {}
+    for folder_path in paths:
+        try:
+            statuses[folder_path] = await asyncio.to_thread(
+                imap_sync.folder_status, client, folder_path
+            )
+        except Exception:
+            logger.exception("Batch status refresh failed for folder %s", folder_path)
+
+    changed = {fid}
+    try:
+        for seen, ids in completed.items():
+            if seen is None:
+                statement = delete(Message).where(Message.id.in_(ids))
+            else:
+                statement = update(Message).where(Message.id.in_(ids)).values(is_seen=seen)
+            await db.execute(statement)
+        for folder in await db.scalars(
+            select(Folder).where(Folder.account_id == aid, Folder.imap_path.in_(paths))
+        ):
+            changed.add(folder.id)
+            worker.apply_status(folder, statuses.get(folder.imap_path, {}))
+        await db.commit()
+    except Exception:
+        logger.exception("Failed to cache completed batch for folder %s", fid)
+        await db.rollback()
+        return False
+    for folder_id in changed:
+        metadata = {"removed_only": True} if folder_id == fid and False not in completed else {}
+        live.publish(
+            "folder", account_id=aid, folder_id=folder_id, flags_only=not moved, **metadata
+        )
+    return len(statuses) == len(paths)
 
 
 async def _fetch_raw(
@@ -254,7 +448,7 @@ async def _fetch_and_parse(db: AsyncSession, message: Message, mark_seen: bool) 
 
 
 @router.get("/{message_id}", response_model=MessageDetail)
-async def get_message(message_id: int, db: DBSession) -> MessageDetail:
+async def get_message(message_id: int, db: DBSession, mark_seen: bool = True) -> MessageDetail:
     result = await db.execute(
         select(Message)
         .where(Message.id == message_id)
@@ -264,15 +458,15 @@ async def get_message(message_id: int, db: DBSession) -> MessageDetail:
     if message is None:
         raise HTTPException(status_code=404, detail="Message not found")
 
-    parsed = await _fetch_and_parse(db, message, mark_seen=True)
+    parsed = await _fetch_and_parse(db, message, mark_seen=mark_seen)
 
-    if not message.is_seen:
+    if mark_seen and not message.is_seen:
         message.is_seen = True
         await db.commit()
         live.publish(
             "folder", account_id=message.account_id, folder_id=message.folder_id, flags_only=True
         )
-    elif db.dirty:
+    elif mark_seen and db.dirty:
         await db.commit()
 
     return MessageDetail(

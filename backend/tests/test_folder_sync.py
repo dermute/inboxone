@@ -29,6 +29,8 @@ class Mailbox:
         self.fail_header_batch = None
         self.header_batches = []
         self.marked = []
+        self.unmarked = []
+        self.moved = []
         self.list_error = False
         self.selects = []
         self.searches = []
@@ -119,7 +121,28 @@ class Mailbox:
     def add_flags(self, uids, flags):
         self.marked.append((self.selected, list(uids)))
         for uid in uids:
-            self.folders[self.selected][uid] = tuple(flags)
+            self.folders[self.selected][uid] = tuple(
+                set(self.folders[self.selected][uid]) | set(flags)
+            )
+
+    def remove_flags(self, uids, flags):
+        self.unmarked.append((self.selected, list(uids)))
+        for uid in uids:
+            self.folders[self.selected][uid] = tuple(
+                set(self.folders[self.selected][uid]) - set(flags)
+            )
+
+    def has_capability(self, capability):
+        return capability == "MOVE"
+
+    def find_special_folder(self, flag):
+        return "Trash" if flag == b"\\Trash" and "Trash" in self.folders else None
+
+    def move(self, uids, destination):
+        self.moved.append((self.selected, list(uids), destination))
+        target = self.folders[destination]
+        for uid in uids:
+            target[max(target, default=0) + 1] = self.folders[self.selected].pop(uid)
 
     def logout(self):
         pass
@@ -151,6 +174,7 @@ async def mail(monkeypatch, tmp_path):
     monkeypatch.setattr(mailbox_queries, "_foreground", asyncio.Semaphore(3))
     monkeypatch.setattr(worker, "open_imap_connection", connect)
     monkeypatch.setattr(routes_messages, "open_imap_connection", connect)
+    monkeypatch.setattr(routes_messages, "async_session_factory", factory)
     monkeypatch.setattr(mailbox_queries, "open_imap_connection", connect)
     monkeypatch.setattr(mailbox_queries, "async_session_factory", factory)
 
@@ -365,6 +389,13 @@ async def test_reading_any_folder_and_missing_remote_message(mail):
     await worker.sync_account(mail.account_id)
     archive_id = (await folders(mail))["Archive/Old"]["id"]
     summary = (await mail.client.get(f"/api/messages?folder_id={archive_id}")).json()["items"][0]
+    preview = await mail.client.get(f"/api/messages/{summary['id']}?mark_seen=false")
+    assert preview.status_code == 200
+    assert preview.json()["text_body"] == "Hello"
+    assert mail.mailbox.fetches[-1][2] == ["BODY.PEEK[]"]
+    assert mail.mailbox.folders["Archive/Old"][1] == ()
+    async with mail.factory() as db:
+        assert (await db.get(Message, summary["id"])).is_seen is False
     response = await mail.client.get(f"/api/messages/{summary['id']}")
     assert response.status_code == 200
     assert response.json()["text_body"] == "Hello"
@@ -515,3 +546,141 @@ async def test_attachment_download_from_non_inbox_does_not_mark_read(mail, monke
         assert (await db.get(Message, summary["id"])).is_seen is False
     response = await mail.client.get(f"/api/messages/{summary['id']}/attachments/99")
     assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_batch_groups_uid_operations_and_reports_per_message_failures(mail, monkeypatch):
+    mail.mailbox.folders = {
+        "INBOX": {1: (), 2: (), 3: (), 4: (), 5: (), 6: ()},
+        "Archive/Old": {1: (b"\\Seen", b"\\Flagged")},
+        "Trash": {1: ()},
+    }
+    await worker.sync_account(mail.account_id)
+    async with mail.factory() as db:
+        ids = {
+            (path, uid): mid
+            for path, uid, mid in await db.execute(
+                select(Folder.imap_path, Message.uid, Message.id).join(Message)
+            )
+        }
+    inbox = [ids["INBOX", uid] for uid in range(1, 7)]
+    archive = ids["Archive/Old", 1]
+    trash = ids["Trash", 1]
+    del mail.mailbox.folders["INBOX"][6]
+    connect = AsyncMock(return_value=mail.mailbox)
+    monkeypatch.setattr(routes_messages, "open_imap_connection", connect)
+    reconciliations = []
+    monkeypatch.setattr(routes_messages, "request_sync", lambda *args: reconciliations.append(args))
+    published = []
+    monkeypatch.setattr(worker.live, "publish", lambda kind, **data: published.append((kind, data)))
+    response = await mail.client.post(
+        "/api/messages/batch",
+        json={
+            "account_id": mail.account_id,
+            "actions": [
+                {"id": inbox[0], "seen": True},
+                {"id": inbox[1], "seen": True},
+                {"id": inbox[2], "delete": True},
+                {"id": inbox[3], "delete": True},
+                {"id": archive, "seen": False},
+                {"id": trash, "delete": True},
+                {"id": inbox[5], "seen": True},
+                {"id": 999, "seen": True},
+            ],
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["succeeded"] == [*inbox[:4], archive]
+    assert [item["id"] for item in response.json()["failed"]] == [trash, inbox[5], 999]
+    assert connect.await_count == 1
+    assert [(path, sorted(uids)) for path, uids in mail.mailbox.marked] == [("INBOX", [1, 2])]
+    assert mail.mailbox.unmarked == [("Archive/Old", [1])]
+    assert [
+        (path, sorted(uids), destination) for path, uids, destination in mail.mailbox.moved
+    ] == [("INBOX", [3, 4], "Trash")]
+    assert mail.mailbox.folders["Archive/Old"][1] == (b"\\Flagged",)
+    async with mail.factory() as db:
+        assert (await db.get(Message, inbox[0])).is_seen
+        assert (await db.get(Message, inbox[2])) is None
+        assert not (await db.get(Message, archive)).is_seen
+        assert (
+            await db.scalar(select(Folder.unread_messages).where(Folder.imap_path == "Trash")) == 3
+        )
+    assert [data["flags_only"] for kind, data in published if kind == "folder"].count(False) == 2
+    assert sum(data.get("removed_only", False) for kind, data in published if kind == "folder") == 1
+
+    response = await mail.client.post(
+        "/api/messages/batch",
+        json={
+            "account_id": mail.account_id,
+            "actions": [{"id": archive, "seen": True}, {"id": archive, "delete": True}],
+        },
+    )
+    assert response.status_code == 422
+    mail.mailbox.validity += 1
+    response = await mail.client.post(
+        "/api/messages/batch",
+        json={"account_id": mail.account_id, "actions": [{"id": inbox[4], "delete": True}]},
+    )
+    assert response.json()["failed"][0]["id"] == inbox[4]
+    assert 5 in mail.mailbox.folders["INBOX"]
+    assert len(reconciliations) == 2
+
+
+@pytest.mark.asyncio
+async def test_batch_reconciles_both_folders_after_indeterminate_move(mail, monkeypatch):
+    mail.mailbox.folders["Trash"] = {}
+    await worker.sync_account(mail.account_id)
+    source = (await mail.client.get("/api/messages")).json()["items"][0]
+    trash = (await folders(mail))["Trash"]["id"]
+    scheduled = []
+    move = mail.mailbox.move
+
+    def disconnect_after_move(uids, destination):
+        move(uids, destination)
+        raise OSError("Connection lost")
+
+    def request_sync(account_id, folder_ids, discover):
+        assert not worker._account_locks[account_id].locked()
+        scheduled.append((account_id, folder_ids, discover))
+
+    monkeypatch.setattr(mail.mailbox, "move", disconnect_after_move)
+    monkeypatch.setattr(routes_messages, "request_sync", request_sync)
+    response = await mail.client.post(
+        "/api/messages/batch",
+        json={"account_id": mail.account_id, "actions": [{"id": source["id"], "delete": True}]},
+    )
+    assert response.json()["succeeded"] == []
+    assert response.json()["failed"][0]["id"] == source["id"]
+    assert mail.mailbox.moved == [("INBOX", [1], "Trash")]
+    assert scheduled == [(mail.account_id, {source["folder_id"], trash}, False)]
+
+
+@pytest.mark.asyncio
+async def test_mark_all_reads_accounts_concurrently_with_isolated_failure(mail, monkeypatch):
+    await worker.sync_account(mail.account_id)
+    async with mail.factory() as db:
+        account = Account(name="Secondary", protocol="imap_basic")
+        db.add(account)
+        await db.flush()
+        secondary = account.id
+        db.add(Folder(account_id=secondary, imap_path="INBOX", is_inbox=True))
+        await db.commit()
+        failed_folder = await db.scalar(select(Folder.id).where(Folder.account_id == secondary))
+    connections = {}
+    ready = asyncio.Event()
+
+    async def open_connection(db, account):
+        connections[account.id] = db
+        if len(connections) == 2:
+            ready.set()
+        await asyncio.wait_for(ready.wait(), timeout=2)
+        assert worker._account_locks[account.id].locked()
+        if account.id == secondary:
+            raise OSError("Unavailable")
+        return mail.mailbox
+
+    monkeypatch.setattr(routes_messages, "open_imap_connection", open_connection)
+    response = await mail.client.post("/api/messages/mark-all-read")
+    assert response.json() == {"updated": 1, "failed_folders": [failed_folder]}
+    assert connections[mail.account_id] is not connections[secondary]

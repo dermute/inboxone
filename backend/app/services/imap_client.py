@@ -143,6 +143,21 @@ def move_to_trash(client: IMAPClient, source_path: str, uid: int, trash_path: st
     client.expunge()
 
 
+def move_selected_to_trash(client: IMAPClient, uids: list[int], trash_path: str) -> None:
+    if client.has_capability("MOVE"):
+        client.move(uids, trash_path)
+        return
+    scoped_expunge = client.has_capability("UIDPLUS")
+    if not scoped_expunge and client.search(["DELETED"]):
+        raise ValueError("This mailbox contains other messages pending expunge")
+    client.copy(uids, trash_path)
+    client.delete_messages(uids)
+    if scoped_expunge:
+        client.expunge(uids)
+    else:
+        client.expunge()
+
+
 def fetch_full_message(
     client: IMAPClient, path: str, uid: int, mark_seen: bool = True, *, selected: bool = False
 ) -> bytes:

@@ -1,3 +1,5 @@
+import { useMemo } from "react";
+import { projectAccounts, useMailQueue } from "../store/mailQueue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { api } from "./client";
@@ -8,6 +10,12 @@ export function useAccounts() {
     queryKey: ["accounts"],
     queryFn: () => api.get<Account[]>("/api/accounts"),
   });
+}
+
+export function useProjectedAccounts() {
+  const { data } = useAccounts();
+  const queue = useMailQueue();
+  return useMemo(() => data && projectAccounts(data, queue), [data, queue]);
 }
 
 export function useCreateAccount() {

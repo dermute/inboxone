@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 
+import type { MessageDetail } from "../api/types";
 import { api } from "../api/client";
 import { toast } from "../store/toastStore";
 import { useMessage } from "../api/useMessages";
@@ -37,7 +38,7 @@ export default function MessageReadingPane({
   onBack,
 }: {
   messageId: number | null;
-  onDelete: (id: number) => void;
+  onDelete: (message: MessageDetail) => void;
   /* Below lg the pane replaces the list, so it needs a way back. */
   onBack: () => void;
 }) {
@@ -190,7 +191,7 @@ export default function MessageReadingPane({
             Forward
           </button>
         </div>
-        <button onClick={() => onDelete(detail.id)} className="glass-button-danger">
+        <button onClick={() => onDelete(detail)} className="glass-button-danger">
           Delete
         </button>
       </div>

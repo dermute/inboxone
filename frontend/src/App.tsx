@@ -10,10 +10,10 @@ import Toaster from "./components/Toaster";
 import InboxPage from "./pages/InboxPage";
 import LoginPage from "./pages/LoginPage";
 import SettingsAccountsPage from "./pages/SettingsAccountsPage";
+import { useMailQueueSession } from "./store/mailQueue";
 import { navigationRef } from "./store/navigation";
 
-function RequireAuth() {
-  const { isAuthenticated, isLoading } = useAuth();
+function RequireAuth({ isAuthenticated, isLoading }: { isAuthenticated: boolean; isLoading: boolean }) {
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -37,11 +37,13 @@ function RequireAuth() {
 }
 
 export default function App() {
+  const { isAuthenticated, isLoading } = useAuth();
+  useMailQueueSession(isAuthenticated, isLoading);
   return (
     <BrowserRouter>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
-        <Route element={<RequireAuth />}>
+        <Route element={<RequireAuth isAuthenticated={isAuthenticated} isLoading={isLoading} />}>
           <Route path="/inbox" element={<InboxPage />} />
           <Route path="/settings/accounts" element={<SettingsAccountsPage />} />
         </Route>

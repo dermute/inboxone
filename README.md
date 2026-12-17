@@ -165,6 +165,14 @@ old one - no need to touch `.env` or restart anything.
   use their provider's automatic Sent storage. If a message is sent but saving its
   copy fails, inboxone displays a warning so you do not accidentally send it again.
 
+Read and unread changes, including marking a message as read when it opens, are
+queued in the current tab. Each account processes its changes in order, and
+different accounts can update at the same time. A deleted message disappears
+immediately and has its own five-second **Undo** window before the move to Trash
+is queued. The queue stays active while you use Settings. The browser warns when
+you try to reload or leave with changes still pending. If you leave anyway,
+unsent changes are lost.
+
 ## Folders and synchronization
 
 All selectable folders are discovered on startup and scheduled account refreshes,

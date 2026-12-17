@@ -23,6 +23,32 @@ let pagination = false;
 let failedQuery = false;
 let refreshSeconds = 900;
 const failures = new Set();
+const batchFailures = new Set();
+const flagFailuresOnce = new Set();
+const removedMessages = new Set();
+const markAllFailures = new Set();
+const batchCalls = [];
+const batchHolds = new Map();
+let capturedAccounts;
+function holdAccountsResponse() {
+  let release;
+  let capture;
+  const captured = new Promise((resolve) => { capture = resolve; });
+  capturedAccounts = { capture, ready: new Promise((resolve) => { release = resolve; }) };
+  return { captured, release };
+}
+function holdBatch(accountId) {
+  let release;
+  batchHolds.set(accountId, new Promise((resolve) => { release = resolve; }));
+  return () => { batchHolds.delete(accountId); release(); };
+}
+async function waitForFixture(condition, message) {
+  const deadline = Date.now() + 45000;
+  while (!condition()) {
+    assert(Date.now() < deadline, message);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
 function hold(method, pattern) {
   let release;
   const item = { method, pattern, promise: new Promise((resolve) => { release = resolve; }) };
@@ -33,7 +59,12 @@ const account = { id: 1, name: "Test mail", color: "#4F46E5", protocol: "imap_ba
   is_active: true, imap_host: "mail.example.test", folders: [
     { id: 1, imap_path: "INBOX", display_name: "Inbox", is_inbox: true, unread_count: 0 },
     { id: 2, imap_path: "Archive", display_name: "Archive", is_inbox: false, unread_count: 0 },
+    { id: 4, imap_path: "History", display_name: "History", is_inbox: false, unread_count: 0 },
   ] };
+const secondAccount = { ...account, id: 2, name: "Other mail", folders: [
+  { id: 3, imap_path: "INBOX", display_name: "Other Inbox", is_inbox: true, unread_count: 0 },
+] };
+const accounts = [account, secondAccount];
 const snapshot = () => ({ health, refresh_seconds: refreshSeconds, accounts: [{
   account_id: 1, name: account.name, color: account.color, health, folders: [{
     folder_id: 1, name: "Inbox", is_inbox: true, mode: "idle",
@@ -46,18 +77,35 @@ function event(type, extra = {}) {
   }) + "\n\n");
 }
 function activity(value) { activities = value; event("activity", { items: value }); }
-function summary(id, subject, folder_id = 1) {
-  return { id, subject, folder_id, account_id: 1, account_name: account.name,
-    account_color: account.color, from_addr: "sender@example.test", to_addrs: [], cc_addrs: [],
+function summary(id, subject, folder_id = 1, accountId = 1) {
+  const owner = accounts.find(({ id }) => id === accountId);
+  return { id, subject, folder_id, account_id: owner.id, account_name: owner.name,
+    account_color: owner.color, from_addr: "sender@example.test", to_addrs: [], cc_addrs: [],
     date_sent: new Date().toISOString(), is_seen: false, is_flagged: false, is_answered: false,
     has_attachments: false, snippet: "Test" };
 }
-const ancient = summary(20, "Ancient invoice", 2);
+const ancient = summary(20, "Ancient invoice", 4);
 const older = summary(99, "Older mail", 2);
+function includesFolder(spec, owner, folder) {
+  if (spec.account_id && owner.id !== Number(spec.account_id)) return false;
+  if (spec.all_folders) return true;
+  return spec.folder_id ? folder.id === Number(spec.folder_id) : folder.is_inbox;
+}
 function matching(spec, values) {
   const term = (spec.search || "").toLowerCase();
-  return values.filter((item) => (!term || item.subject.toLowerCase().includes(term)) &&
-    (!spec.unread_only || !item.is_seen));
+  return values.filter((item) => {
+    const owner = accounts.find(({ id }) => id === item.account_id);
+    const folder = owner.folders.find(({ id }) => id === item.folder_id);
+    return includesFolder(spec, owner, folder) && (!term || item.subject.toLowerCase().includes(term)) &&
+      (!spec.unread_only || !item.is_seen);
+  });
+}
+function updateUnreadCounts() {
+  for (const owner of accounts) {
+    for (const folder of owner.folders) {
+      folder.unread_count = items.filter((item) => item.folder_id === folder.id && !item.is_seen).length;
+    }
+  }
 }
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
@@ -93,7 +141,15 @@ const server = http.createServer(async (req, res) => {
   else if (url.pathname === "/api/settings") {
     if (req.method === "PATCH") { refreshSeconds = payload.sync_interval_seconds; event("settings"); }
     body = { sync_interval_seconds: refreshSeconds };
-  } else if (url.pathname === "/api/accounts") body = [account];
+  } else if (url.pathname === "/api/accounts") {
+    body = structuredClone(accounts);
+    if (capturedAccounts) {
+      const gate = capturedAccounts;
+      capturedAccounts = undefined;
+      gate.capture();
+      await gate.ready;
+    }
+  }
   else if (url.pathname.endsWith("/folders")) body = account.folders;
   else if (url.pathname === "/api/sync/activity") body = { items: activities };
   else if (url.pathname === "/api/sync/connections") body = snapshot();
@@ -113,29 +169,71 @@ const server = http.createServer(async (req, res) => {
       const page = Number(url.searchParams.get("page") || 0);
       const values = [...items, ancient, older];
       const pending = job.spec.search === "Slow";
+      const folders = accounts.flatMap((owner) =>
+        owner.folders.filter((folder) => includesFolder(job.spec, owner, folder)));
       body = {
-        items: pending || failedQuery ? [] : page === 1 ? [older] : job.ids.map((id) => values.find((item) => item.id === id)).filter(Boolean),
+        items: pending || failedQuery ? [] : page === 1 ? matching(job.spec, [older]).filter(({ id }) => !removedMessages.has(id)) : job.ids.map((id) => values.find((item) => item.id === id)).filter(Boolean),
         next_cursor: !pending && page === 0 && job.paginate ? "1" : null,
-        query_status: pending ? "pending" : failedQuery ? "partial" : "complete", folders_checked: pending ? 0 : 2,
-        folders_total: 2, errors: failedQuery ? [{ folder_id: 1, name: "Inbox" }, { folder_id: 2, name: "Archive" }] : [],
+        query_status: pending ? "pending" : failedQuery ? "partial" : "complete",
+        folders_checked: pending ? 0 : folders.length, folders_total: folders.length,
+        errors: failedQuery ? folders.map((folder) => ({ folder_id: folder.id, name: folder.display_name })) : [],
       };
     }
+  } else if (url.pathname === "/api/messages/batch") {
+    batchCalls.push(payload);
+    await batchHolds.get(payload.account_id);
+    const succeeded = [];
+    const failed = [];
+    const changedFolders = new Set();
+    for (const action of payload.actions) {
+      const item = [...items, ancient, older].find((message) => message.id === action.id);
+      if (!item || item.account_id !== payload.account_id || batchFailures.has(action.id) ||
+          (action.seen !== undefined && flagFailuresOnce.delete(action.id))) {
+        failed.push({ id: action.id, error: "Mail server unavailable" });
+        continue;
+      }
+      if (action.delete) {
+        removedMessages.add(item.id);
+        items = items.filter((message) => message.id !== item.id);
+      } else item.is_seen = action.seen;
+      succeeded.push(action.id);
+      changedFolders.add(item.folder_id);
+    }
+    updateUnreadCounts();
+    for (const folder_id of changedFolders) event("folder", {
+      folder_id,
+      account_id: payload.account_id,
+      flags_only: payload.actions.every((action) => !action.delete),
+      removed_only: payload.actions.every((action) => action.delete),
+    });
+    body = { succeeded, failed };
+  } else if (url.pathname === "/api/messages/mark-all-read") {
+    const accountId = Number(url.searchParams.get("account_id"));
+    const folderId = Number(url.searchParams.get("folder_id"));
+    const targets = accounts.filter((owner) => !accountId || owner.id === accountId).flatMap((owner) =>
+      owner.folders.filter((folder) => folderId ? folder.id === folderId : folder.is_inbox));
+    const failed_folders = targets.filter((folder) => markAllFailures.has(folder.id)).map((folder) => folder.id);
+    let updated = 0;
+    for (const item of items) {
+      if (!item.is_seen && targets.some((folder) => folder.id === item.folder_id) &&
+          !failed_folders.includes(item.folder_id)) {
+        item.is_seen = true;
+        updated++;
+      }
+    }
+    updateUnreadCounts();
+    body = { updated, failed_folders };
   } else if (/^\/api\/messages\/\d+$/.test(url.pathname)) {
     const id = Number(url.pathname.split("/").pop());
     const item = [...items, ancient, older].find((message) => message.id === id);
-    if (req.method === "DELETE") { items = items.filter((message) => message.id !== id); body = { deleted: true }; }
-    else { item.is_seen = true; body = { ...item, text_body: "Message body", html_body: null,
-      attachments: [{ part_index: "1", filename: "test.txt" }], references: null }; }
-  } else if (url.pathname.endsWith("/flags")) {
-    const id = Number(url.pathname.split("/")[3]);
-    const item = [...items, ancient, older].find((message) => message.id === id);
-    Object.assign(item, { ...(payload.seen !== undefined ? { is_seen: payload.seen } : {}),
-      ...(payload.flagged !== undefined ? { is_flagged: payload.flagged } : {}) });
-    body = item;
+    if (url.searchParams.get("mark_seen") !== "false") item.is_seen = true;
+    body = { ...item, text_body: "Message body", html_body: null,
+      attachments: [{ part_index: "1", filename: "test.txt" }], references: null };
   } else if (url.pathname.endsWith("/attachments/1")) { res.end("attachment"); return; }
   else if (/\/(reply|forward)$/.test(url.pathname)) body = { sent: true, warning: null };
   else if (url.pathname === "/api/messages") body = {
     items: url.searchParams.has("notifications_only") ? notifications : matching({
+      account_id: url.searchParams.get("account_id"), folder_id: url.searchParams.get("folder_id"),
       search: url.searchParams.get("search"), unread_only: url.searchParams.has("unread_only"),
     }, items), next_cursor: null,
   };
@@ -193,8 +291,12 @@ const server = http.createServer(async (req, res) => {
     await page.waitForFunction(() => window.notificationTitles.includes("Live arrival"));
     await page.getByLabel("2 unread").first().waitFor();
 
+    for (const item of items) item.folder_id = 2;
+    notifications = [];
+    updateUnreadCounts();
+    event("folders");
     await page.getByRole("button", { name: "Expand folders for Test mail" }).click();
-    const archive = page.getByRole("button", { name: "Archive", exact: true });
+    const archive = page.getByRole("button", { name: /^Archive/ });
     const releaseNav = hold("POST", "/api/sync/trigger?folder_id=2&navigation=true");
     await archive.click();
     await footer.getByText("Test mail · Refreshing Archive…", { exact: true }).waitFor();
@@ -204,7 +306,7 @@ const server = http.createServer(async (req, res) => {
     assert(calls.includes("POST /api/sync/trigger?folder_id=2&navigation=true"));
 
     activity([{ id: "background", label: "Syncing another account…", kind: "sync", account_id: 9 }]);
-    let release = hold("GET", "/api/messages/1");
+    let release = hold("GET", "/api/messages/1?mark_seen=false");
     await page.getByRole("button", { name: /Historical import/ }).click();
     await footer.getByText("Opening message…", { exact: true }).waitFor();
     await footer.getByText("+1 more", { exact: true }).waitFor();
@@ -213,19 +315,27 @@ const server = http.createServer(async (req, res) => {
     activity([]);
     await connected().waitFor();
 
-    const bodyFetches = count("GET /api/messages/1");
+    await waitForFixture(() => items.find(({ id }) => id === 1).is_seen,
+      "opening Historical import committed its read flag");
+    // Let the earlier Archive event finish its 250 ms coalescing window.
+    await page.waitForTimeout(500);
+    const bodyFetches = count("GET /api/messages/1?mark_seen=false");
     const listFetches = count("GET /api/messages?account_id=1&folder_id=2");
     for (let i = 0; i < 50; i++) event("folder", { folder_id: 1 });
     await page.waitForTimeout(600);
-    assert.equal(count("GET /api/messages/1"), bodyFetches, "other-folder batches never refetch the body");
+    assert.equal(count("GET /api/messages/1?mark_seen=false"), bodyFetches, "other-folder batches never refetch the body");
     assert.equal(count("GET /api/messages?account_id=1&folder_id=2"), listFetches, "other-folder batches do not refresh this list");
     await page.getByRole("button", { name: /Live arrival/ }).click();
     await page.getByRole("heading", { name: "Live arrival", exact: true }).waitFor();
+    const historic = page.getByRole("listitem").filter({ hasText: "Historical import" });
+    await historic.getByRole("button", { name: "Mark as unread" }).click();
+    const reopenedRead = page.waitForRequest((request) => request.url().endsWith("/api/messages/batch") &&
+      request.postDataJSON().actions.some(({ id, seen }) => id === 1 && seen));
     await page.getByRole("button", { name: /Historical import/ }).click();
+    await reopenedRead;
     await page.getByRole("heading", { name: "Historical import", exact: true }).waitFor();
     await connected().waitFor();
-    assert.equal(count("GET /api/messages/1"), bodyFetches, "reopening uses the cached body");
-    assert(count("POST /api/messages/1/flags") > 0, "reopening still marks the message as read");
+    assert.equal(count("GET /api/messages/1?mark_seen=false"), bodyFetches, "reopening uses the cached body");
 
     release = hold("GET", "/api/messages/1/attachments/1");
     await page.getByRole("link", { name: "test.txt" }).click();
@@ -268,11 +378,17 @@ const server = http.createServer(async (req, res) => {
     release();
     await page.getByText("Older mail", { exact: true }).waitFor();
     await connected().waitFor();
-    release = hold("DELETE", "/api/messages/99");
+    release = holdBatch(1);
+    const deleteJobCount = queryRequests.length;
     await page.getByRole("listitem").filter({ hasText: "Older mail" }).getByRole("button", { name: "Delete message" }).click();
-    await footer.getByText("Deleting message…", { exact: true }).waitFor();
+    await page.waitForRequest((request) => request.url().endsWith("/api/messages/batch") &&
+      request.postDataJSON().actions.some(({ id }) => id === 99));
+    const deleteRefresh = page.waitForResponse((response) => response.url().includes("/api/mailbox-queries/") &&
+      response.request().method() === "GET");
     release();
+    await deleteRefresh;
     await connected().waitFor();
+    assert.equal(queryRequests.length, deleteJobCount, "a delete from the source folder keeps its mailbox job");
 
     const refresh = footer.getByRole("button", { name: "Refresh all", exact: true });
     const beforeManual = count("POST /api/sync/trigger");
@@ -304,12 +420,19 @@ const server = http.createServer(async (req, res) => {
     await page.reload();
     await page.waitForFunction(() => document.querySelector('input[type="number"]')?.value === "30");
     await page.getByRole("link", { name: /Back to inbox/ }).click();
-    failures.add("GET /api/messages/3");
+    await page.getByRole("button", { name: "Expand folders for Test mail" }).click();
+    await page.getByRole("button", { name: /^Archive/ }).click();
+    failures.add("GET /api/messages/3?mark_seen=false");
     await page.getByRole("button", { name: /Reconnect catch-up/ }).click();
     await page.getByRole("alert").filter({ hasText: "Mail server unavailable" }).waitFor();
-    failures.delete("GET /api/messages/3");
+    const reconnectRow = page.getByRole("listitem").filter({ hasText: "Reconnect catch-up" });
+    await reconnectRow.getByRole("button", { name: "Mark as read" }).waitFor();
+    assert(!batchCalls.some(({ actions }) => actions.some(({ id }) => id === 3)),
+      "a failed detail fetch does not enqueue a read flag");
+    failures.delete("GET /api/messages/3?mark_seen=false");
     await page.getByRole("button", { name: "Retry", exact: true }).click();
     await page.getByRole("heading", { name: "Reconnect catch-up", exact: true }).waitFor();
+    await reconnectRow.getByRole("button", { name: "Mark as unread" }).waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole("button", { name: "Back to message list", exact: true }).waitFor();
     const bounds = await footer.boundingBox();
@@ -317,10 +440,119 @@ const server = http.createServer(async (req, res) => {
     await connected().click();
     await page.getByRole("dialog", { name: "Connection status" }).waitFor();
     await page.getByRole("button", { name: "Close", exact: true }).click();
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    page.setDefaultTimeout(45000);
+    const row = (subject) => page.getByRole("listitem").filter({ hasText: subject });
+    const deleteRow = (subject) => row(subject).getByRole("button", { name: "Delete message" }).click();
+    const expectTitle = (unread) => page.waitForFunction((count) =>
+      document.title === (count ? `(${count}) inboxone` : "inboxone"), unread);
+    items = [summary(31, "Delete successful"), summary(32, "Undo this delete"),
+      summary(33, "Delete other account", 3, 2), summary(34, "Delete failed"),
+      summary(35, "Keep other account unread", 3, 2), summary(36, "Delete from pane"),
+      summary(37, "Follow-up one"), summary(38, "Follow-up two")];
+    updateUnreadCounts();
+    event("folders");
+    await page.getByRole("button", { name: /^All inboxes/ }).click();
+    await row("Delete from pane").waitFor();
+    await expectTitle(8);
+
+    const stale = holdAccountsResponse();
+    event("counts");
+    await stale.captured;
+    const releaseFirst = holdBatch(1);
+    batchFailures.add(34);
+    await deleteRow("Delete successful");
+    await deleteRow("Undo this delete");
+    await deleteRow("Delete other account");
+    await deleteRow("Delete failed");
+    await expectTitle(4);
+    await page.getByRole("button", { name: "Undo", exact: true }).nth(1).click();
+    await row("Undo this delete").waitFor();
+    await expectTitle(5);
+    await page.getByRole("link", { name: "Settings", exact: true }).click();
+    await expectTitle(5);
+    await page.getByRole("link", { name: /Back to inbox/ }).click();
+    await row("Delete successful").waitFor({ state: "hidden" });
+    await row("Delete other account").waitFor({ state: "hidden" });
+    await waitForFixture(() => !items.some(({ id }) => id === 33),
+      "account B completed while account A's request was held");
+    const hasFirstDelete = () => batchCalls.some(({ account_id, actions }) =>
+      account_id === 1 && actions.some(({ id }) => id === 31));
+    await waitForFixture(hasFirstDelete, "the first account A delete reached the server");
+    assert(items.some(({ id }) => id === 31));
+    assert(await page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true }))),
+      "the browser warns before leaving while a batch is held");
+    await row("Follow-up one").getByRole("button", { name: "Mark as read" }).click();
+    await row("Follow-up two").getByRole("button", { name: "Mark as read" }).click();
+    await expectTitle(3);
+    await page.evaluate(() => {
+      window.reappearingDeletes = [];
+      window.invalidUnreadTitles = [];
+      new MutationObserver(() => {
+        if (!/^\([34]\) inboxone$/.test(document.title)) window.invalidUnreadTitles.push(document.title);
+      }).observe(document.head.querySelector("title"), { childList: true, subtree: true, characterData: true });
+      new MutationObserver(() => {
+        for (const node of document.querySelectorAll("[data-msg-row]")) {
+          if (/Delete successful|Delete other account/.test(node.textContent)) {
+            window.reappearingDeletes.push(node.textContent);
+          }
+        }
+      }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    });
+    releaseFirst();
+    stale.release();
+    await waitForFixture(() => batchCalls.some(({ account_id, actions }) => account_id === 1 &&
+      [37, 38].every((id) => actions.some((action) => action.id === id && action.seen))),
+    "both edits queued during the held write ran in the same follow-up");
+    await row("Delete failed").waitFor();
+    await expectTitle(4);
+    assert(!batchCalls.some(({ actions }) => actions.some(({ id }) => id === 32)), "Undo cancels only its delete");
+    assert.deepEqual(await page.evaluate(() => {
+      const results = [...window.reappearingDeletes, ...window.invalidUnreadTitles];
+      return results;
+    }), []);
+
+    const releaseFlag = holdBatch(2);
+    flagFailuresOnce.add(35);
+    const firstFlag = page.waitForRequest((request) => request.url().endsWith("/api/messages/batch") &&
+      request.postDataJSON().actions.some(({ id, seen }) => id === 35 && seen));
+    const otherRow = row("Keep other account unread");
+    await otherRow.getByRole("button", { name: "Mark as read" }).click();
+    await firstFlag;
+    await expectTitle(3);
+    await otherRow.getByRole("button", { name: "Mark as unread" }).click();
+    await expectTitle(4);
+    const latestFlag = page.waitForResponse((response) => response.url().endsWith("/api/messages/batch") &&
+      response.request().postDataJSON().actions.some(({ id, seen }) => id === 35 && seen === false));
+    releaseFlag();
+    await latestFlag;
+    await expectTitle(4);
+    assert.equal(items.find(({ id }) => id === 35).is_seen, false, "the latest read flag survives an older failure");
+
+    markAllFailures.add(3);
+    const markResponse = page.waitForResponse((response) =>
+      response.url().includes("mark-all-read?account_id=2"));
+    await page.getByRole("button", { name: "Mark all as read" }).click();
+    await markResponse;
+    await expectTitle(1);
+    await row("Keep other account unread").getByRole("button", { name: "Mark as read" }).waitFor();
+    await row("Delete from pane").getByRole("button", { name: "Mark as unread" }).click();
+    await expectTitle(2);
+    await page.getByRole("checkbox", { name: "Unread", exact: true }).check();
+    await row("Delete from pane").getByRole("button", { name: /Delete from pane/ }).click();
+    await page.getByRole("heading", { name: "Delete from pane", exact: true }).waitFor();
+    await row("Delete from pane").waitFor({ state: "hidden" });
+    const paneDelete = page.waitForResponse((response) => response.url().endsWith("/api/messages/batch") &&
+      response.request().postDataJSON().actions.some(({ id, delete: removed }) => id === 36 && removed));
+    await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await paneDelete;
+    assert(!items.some(({ id }) => id === 36), "the pane deletes a message removed from the unread list");
+
     assert.deepEqual(errors, []);
-    console.log("Browser smoke passed: on-demand loading, scoped events, cached bodies/read flags, historical search/all folders, cancellation, pagination, notifications, sending, attachments, reconnects, Settings and mobile.");
+    console.log("Browser smoke passed: live sync, mailbox search, cached bodies, optimistic flags and deletes, Undo, partial mark-all, notifications, sending, attachments, reconnects, Settings and mobile.");
   } catch (error) {
     console.error("Recent requests:", calls.slice(-25));
+    console.error("Batch requests:", JSON.stringify(batchCalls));
     console.error("Footer:", await page.locator("footer").innerText());
     throw error;
   } finally {

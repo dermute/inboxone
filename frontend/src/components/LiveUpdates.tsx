@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { receiveActivity, refreshActivity } from "../store/activityStore";
+import { subscribeToMailQueueRefresh } from "../store/mailQueue";
 import { useLiveSync } from "../api/liveSync";
 import { affectsMailQuery, type MailEvent } from "../api/mailEvents";
 import type { Account } from "../api/types";
@@ -40,6 +41,7 @@ export default function LiveUpdates() {
         void cache.invalidateQueries({ queryKey: ["connections"] });
       }, 250);
     };
+    const unsubscribeQueueRefresh = subscribeToMailQueueRefresh(invalidate);
     const connectionsChanged = () => {
       if (connectionTimer !== undefined) return;
       connectionTimer = window.setTimeout(() => {
@@ -87,10 +89,9 @@ export default function LiveUpdates() {
         if (data.type === "snapshot" && initialSnapshot) {
           initialSnapshot = false;
           countsChanged();
-        } else if (data.type === "snapshot" || data.type === "folder" || data.type === "folders") {
+        } else if (data.type === "snapshot" || data.type === "folder" ||
+          data.type === "folders" || data.type === "counts") {
           invalidate(data);
-        } else if (data.type === "counts") {
-          countsChanged();
         } else if (data.type !== "activity") {
           connectionsChanged();
         }
@@ -125,6 +126,7 @@ export default function LiveUpdates() {
     window.addEventListener("pageshow", onVisibility);
     return () => {
       disposed = true;
+      unsubscribeQueueRefresh();
       stream?.close();
       window.clearTimeout(reconnectTimer);
       window.clearTimeout(invalidationTimer);

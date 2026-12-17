@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 
-import { useAccounts } from "../api/useAccounts";
+import { useProjectedAccounts } from "../api/useAccounts";
 import { inboxUnreadCount } from "../api/inboxes";
 
 const BASE_ICON_SRC = "/favicon.svg";
@@ -66,7 +66,7 @@ function drawBadgedIcon(canvas: HTMLCanvasElement, base: HTMLImageElement, count
 // favicon shows), so the count is also drawn as a badge onto a canvas copy
 // of the favicon and swapped in as the tab icon.
 export default function TabUnreadIndicator() {
-  const { data: accounts } = useAccounts();
+  const accounts = useProjectedAccounts();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastDrawnCount = useRef<number | null>(null);
 
@@ -94,7 +94,8 @@ export default function TabUnreadIndicator() {
     }
     loadBaseIcon()
       .then((base) => {
-        link.href = drawBadgedIcon(canvasRef.current!, base, total);
+        if (lastDrawnCount.current !== total || !canvasRef.current) return;
+        link.href = drawBadgedIcon(canvasRef.current, base, total);
         link.type = "image/png";
       })
       .catch(() => {
@@ -105,6 +106,7 @@ export default function TabUnreadIndicator() {
 
   useEffect(() => {
     return () => {
+      lastDrawnCount.current = null;
       document.title = "inboxone";
       const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
       if (link) {

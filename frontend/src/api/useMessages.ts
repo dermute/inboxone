@@ -1,10 +1,10 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 
 import { api, ApiError } from "./client";
-import type { MessageDetail, MessageListPage } from "./types";
+import type { MessageDetail, MessageListPage, MessageSummary } from "./types";
 import { useAccounts } from "./useAccounts";
-import { toast } from "../store/toastStore";
+import { enqueueSeen, readIntentVersion } from "../store/mailQueue";
 
 interface SendResult {
   sent: boolean;
@@ -53,6 +53,8 @@ export function useMessages(filters: MessageFilters) {
     getNextPageParam: (lastPage) => lastPage.next_cursor,
   });
   const startKey = ["mailbox-query", filters, membership];
+  const scope = JSON.stringify(startKey);
+  const lastReadyJob = useRef<{ id: string; scope: string } | null>(null);
   const start = useQuery({
     queryKey: startKey,
     queryFn: ({ signal }) => api.post<{ id: string }>("/api/mailbox-queries", {
@@ -98,10 +100,16 @@ export function useMessages(filters: MessageFilters) {
     };
     // The serialized scope, rather than a newly allocated filters object, owns the job.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cache, id, JSON.stringify(startKey)]);
+  }, [cache, id, scope]);
   const ready = remote.data?.pages[0]?.query_status !== "pending" && remote.data !== undefined;
   const last = lastPage(remote.data?.pages);
   const allFailed = Boolean(last?.folders_total && last.errors?.length === last.folders_total);
+  useEffect(() => {
+    if (id && ready && !allFailed) lastReadyJob.current = { id, scope };
+  }, [id, scope, ready, allFailed]);
+  const previous = lastReadyJob.current;
+  const previousData = !ready && !remote.isError && !start.isError && previous?.scope === scope ?
+    cache.getQueryData<InfiniteData<MessageListPage>>(["mailbox-pages", filters, previous.id]) : undefined;
   const query = ready && !allFailed ? remote : local;
   // Keep cached matches from failed folders when the other providers succeed.
   const failedFolders = new Set(last?.errors?.map((error) => error.folder_id));
@@ -112,13 +120,13 @@ export function useMessages(filters: MessageFilters) {
   const data = cached.length && remote.data ? { ...remote.data, pages: [
     { ...remote.data.pages[0], items: [...remote.data.pages[0].items, ...cached].sort((a, b) =>
       (b.date_sent ?? "").localeCompare(a.date_sent ?? "") || b.id - a.id) }, ...remote.data.pages.slice(1),
-  ] } : query.data;
+  ] } : previousData ?? query.data;
   const checking = membership !== "" && !start.isError && !remote.isError &&
     (start.isPending || remote.isPending || last?.query_status === "pending");
   const warning = start.isError || remote.isError ?
     "Could not check the mail server. Showing cached messages; refresh to retry." :
     last?.errors?.length ? `Results are incomplete: ${last.errors.map((error) => error.name).join(", ")} could not be checked. Cached messages are shown where available.` : null;
-  return { ...query, data, checking, warning,
+  return { ...query, data, hasNextPage: !previousData && query.hasNextPage, checking, warning,
     progress: last?.folders_total ? `${last.folders_checked ?? 0}/${last.folders_total} folders` : null,
   };
 }
@@ -132,86 +140,46 @@ export function useRecentUnread(membership: string) {
   });
 }
 
+export function cachedMessageSummary(cache: QueryClient, id: number): MessageSummary | undefined {
+  const queries = cache.getQueryCache().findAll({ predicate: (query) =>
+    query.queryKey[0] === "mailbox-pages" ||
+    (query.queryKey[0] === "messages" && typeof query.queryKey[1] === "object"),
+  }).sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt);
+  for (const query of queries) {
+    const data = query.state.data as InfiniteData<MessageListPage> | undefined;
+    for (const page of data?.pages ?? []) {
+      const message = page.items.find((item) => item.id === id);
+      if (message) return message;
+    }
+  }
+}
+
 export function useMessage(id: number | null) {
   const queryClient = useQueryClient();
-  const lastOpened = useRef<number | null>(null);
+  const opening = useRef<{ id: number; version: number; recorded: boolean } | null>(null);
   const query = useQuery({
     queryKey: ["messages", "detail", id],
-    queryFn: async ({ signal }) => {
-      const detail = await api.get<MessageDetail>(`/api/messages/${id}`, { signal, activity: {
-        label: queryClient.getQueryData(["messages", "detail", id]) ? "Refreshing message…" : "Opening message…",
-        kind: "message", message_id: id,
-      } });
-      // Opening a message marks it read server-side (if it wasn't already), which
-      // changes unread counts, so refresh the list and sidebar caches.
-      queryClient.invalidateQueries({ queryKey: ["accounts"] });
-      queryClient.invalidateQueries({ queryKey: ["messages"], exact: false, predicate: (query) =>
-        query.queryKey[1] !== "detail"
-      });
-      queryClient.invalidateQueries({ queryKey: ["mailbox-pages"] });
-      return detail;
-    },
+    queryFn: ({ signal }) => api.get<MessageDetail>(`/api/messages/${id}?mark_seen=false`, { signal, activity: {
+      label: queryClient.getQueryData(["messages", "detail", id]) ? "Refreshing message…" : "Opening message…",
+      kind: "message", message_id: id,
+    } }),
     enabled: id !== null,
     staleTime: Infinity,
   });
   useEffect(() => {
-    if (lastOpened.current === id) return;
-    lastOpened.current = id;
-    // Reopening a cached body still marks the message read, through a small flag
-    // operation rather than downloading the immutable body again.
-    if (id === null || !query.data || query.isFetching) return;
-    void api.post(`/api/messages/${id}/flags`, { seen: true }).then(() => {
-      void queryClient.invalidateQueries({ queryKey: ["accounts"] });
-      void queryClient.invalidateQueries({ queryKey: ["mailbox-pages"] });
-      void queryClient.invalidateQueries({ queryKey: ["messages"], predicate: (item) => item.queryKey[1] !== "detail" });
-    }).catch(() => toast("Could not mark the message as read. Try again."));
-  }, [id, queryClient]);
+    if (id === null) {
+      opening.current = null;
+      return;
+    }
+    if (opening.current?.id !== id) {
+      opening.current = { id, version: readIntentVersion(id), recorded: false };
+    }
+    if (query.isSuccess && query.data.id === id && !opening.current.recorded) {
+      opening.current.recorded = true;
+      enqueueSeen(cachedMessageSummary(queryClient, id) ?? query.data, true, opening.current.version);
+    }
+  }, [id, query.isSuccess, query.data, queryClient]);
   return query;
-}
-
-export function useUpdateFlags() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({ id, seen, flagged }: { id: number; seen?: boolean; flagged?: boolean }) =>
-      api.post(`/api/messages/${id}/flags`, { seen, flagged }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["messages"], predicate: (query) => query.queryKey[1] !== "detail" });
-      queryClient.invalidateQueries({ queryKey: ["mailbox-pages"] });
-      queryClient.invalidateQueries({ queryKey: ["mailbox-query"], predicate: (query) =>
-        Boolean((query.queryKey[1] as MessageFilters)?.unreadOnly) });
-      queryClient.invalidateQueries({ queryKey: ["accounts"] });
-    },
-  });
-}
-
-export function useMarkAllRead() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({ accountId, folderId }: { accountId?: number | null; folderId?: number | null }) => {
-      const params = new URLSearchParams();
-      if (accountId) params.set("account_id", String(accountId));
-      if (folderId) params.set("folder_id", String(folderId));
-      const qs = params.toString();
-      return api.post(`/api/messages/mark-all-read${qs ? `?${qs}` : ""}`);
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["messages"], predicate: (query) => query.queryKey[1] !== "detail" });
-      queryClient.invalidateQueries({ queryKey: ["mailbox-query"] });
-      queryClient.invalidateQueries({ queryKey: ["accounts"] });
-    },
-  });
-}
-
-export function useDeleteMessage() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (id: number) => api.delete(`/api/messages/${id}`),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["messages"], predicate: (query) => query.queryKey[1] !== "detail" });
-      queryClient.invalidateQueries({ queryKey: ["mailbox-query"] });
-      queryClient.invalidateQueries({ queryKey: ["accounts"] });
-    },
-  });
 }
 
 export function useReply() {
