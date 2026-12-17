@@ -1,3 +1,4 @@
+import { mailKeys } from "./mailKeys";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
@@ -42,7 +43,7 @@ export function useMicrosoftOAuthFlow(reconnectAccountId?: number) {
 
   useEffect(() => {
     if (poll.data?.status === "complete") {
-      queryClient.invalidateQueries({ queryKey: ["accounts"] });
+      queryClient.invalidateQueries({ queryKey: mailKeys.accounts });
     }
   }, [poll.data?.status, queryClient]);
 

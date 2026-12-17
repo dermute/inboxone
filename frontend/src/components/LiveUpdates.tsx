@@ -1,3 +1,4 @@
+import { mailKeys } from "../api/mailKeys";
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
@@ -28,28 +29,28 @@ export default function LiveUpdates() {
         const events = changes;
         changes = [];
         invalidationTimer = undefined;
-        const accounts = cache.getQueryData<Account[]>(["accounts"]) ?? [];
+        const accounts = cache.getQueryData<Account[]>(mailKeys.accounts) ?? [];
         const resets = events.filter((change) => change.reset);
         if (resets.length) {
-          cache.removeQueries({ predicate: (query) => query.queryKey[0] === "messages" &&
+          cache.removeQueries({ predicate: (query) => query.queryKey[0] === mailKeys.messages[0] &&
             query.queryKey[1] === "detail" && resets.some((change) =>
               (query.state.data as { folder_id?: number } | undefined)?.folder_id === change.folder_id) });
         }
         void cache.invalidateQueries({ predicate: (query) =>
-          events.some((change) => !(query.queryKey[0] === "mailbox-query" && change.origin_query &&
+          events.some((change) => !(query.queryKey[0] === mailKeys.jobs[0] && change.origin_query &&
             (query.state.data as { id?: string } | undefined)?.id === change.origin_query) &&
             affectsMailQuery(query.queryKey, change, accounts)) });
-        void cache.invalidateQueries({ queryKey: ["accounts"] });
+        void cache.invalidateQueries({ queryKey: mailKeys.accounts });
         void cache.invalidateQueries({ queryKey: ["connections"] });
       }, 250);
     };
     const accountRevisions = new Map(
-      cache.getQueryData<Account[]>(["accounts"])?.map((account) => [account.id, account.mailbox_revision]),
+      cache.getQueryData<Account[]>(mailKeys.accounts)?.map((account) => [account.id, account.mailbox_revision]),
     );
     // Refetched accounts also catch replacements while the stream was disconnected.
     const unsubscribeAccounts = cache.getQueryCache().subscribe((event) => {
       if (event.type !== "updated" || event.action.type !== "success" ||
-        event.query.queryKey.length !== 1 || event.query.queryKey[0] !== "accounts") return;
+        event.query.queryKey.length !== 1 || event.query.queryKey[0] !== mailKeys.accounts[0]) return;
       for (const account of event.query.state.data as Account[]) {
         const previous = accountRevisions.get(account.id);
         accountRevisions.set(account.id, account.mailbox_revision);
@@ -67,7 +68,7 @@ export default function LiveUpdates() {
       }, 250);
     };
     const countsChanged = () => {
-      void cache.invalidateQueries({ queryKey: ["accounts"] });
+      void cache.invalidateQueries({ queryKey: mailKeys.accounts });
       connectionsChanged();
     };
     const presence = (refreshStatus = false) => {

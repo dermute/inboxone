@@ -308,6 +308,12 @@ docker compose up -d --build
 
 ## Development (without Docker)
 
+Use the latest stable Python and Node.js releases. Runtime images follow the
+floating `python:3-alpine` and `node:alpine` tags. Installs resolve current
+stable dependencies without exact package pins or lockfiles. The project npm
+configuration disables lockfile generation. Use a fresh virtual environment and
+an empty `node_modules` directory to check current dependency compatibility.
+
 ```bash
 # backend (from the repository root)
 python3 -m venv .venv
@@ -327,20 +333,33 @@ The Vite dev server proxies `/api` requests to `http://localhost:8000`.
 
 ## Verification
 
-Run `pytest -q` from `backend` after installing the development dependencies, and
-`npm run build` from `frontend`. The live-sync backend tests use fake IMAP sockets
+From the repository root, after installing the development dependencies:
+
+```bash
+(cd backend && python -m pytest -q && ruff check .)
+(cd frontend && npm test && npm run typecheck && npm run build)
+(cd frontend && npx playwright-core install chromium && npm run test:browser)
+docker build --pull --no-cache -f docker/Dockerfile -t inboxone:verified .
+bash docker/verify-image.sh inboxone:verified
+```
+
+On Linux, use `npx playwright-core install --with-deps chromium` to install
+Chromium's system dependencies if needed. The live-sync backend tests use fake IMAP sockets
 and an isolated SQLite database, including reconnects, IDLE fallback, UIDVALIDITY,
 visibility leases, event ordering, request merging, and account lifecycle changes.
 
-The optional browser smoke test uses the production build and a local fake API; it
-never contacts real mail accounts. With `playwright-core` and Chromium available, run
-`node scripts/verify-live-sync.cjs` from `frontend` after building. Set `CHROMIUM_PATH`
+The browser smoke test uses the production build and a local fake API with
+synthetic messages. Set `CHROMIUM_PATH`
 if using a system Chromium, and `PLAYWRIGHT_MODULE` if the package is installed
 outside the frontend. This checks live messages/counts, notification history suppression,
 reconnection, activity lifetimes and foreground priority, status colors, retry controls,
 Settings, and the mobile status bar and dialog. It also checks sign-in, session
 expiry, sign-out, external request blocking, reply and forward behavior, partial
 SMTP acceptance, and delete undo using synthetic messages.
+
+CI runs these checks on pull requests, pushes to main and weekly. The image
+build pulls current base images and bypasses the build cache. Only successful
+pushes to main publish the tested image to GHCR as `latest`.
 
 ## Known limitations / roadmap
 

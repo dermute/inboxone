@@ -8,6 +8,8 @@ reimplementing IMAP async.
 
 from __future__ import annotations
 
+import socket
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -33,7 +35,12 @@ class FetchedHeader:
 def connect_basic(host: str, port: int, use_tls: bool, username: str, password: str) -> IMAPClient:
     client = IMAPClient(host, port=port, ssl=use_tls, timeout=30)
     client.normalise_times = False
-    client.login(username, password)
+    try:
+        client.login(username, password)
+    except Exception:
+        with suppress(Exception):
+            client.shutdown()
+        raise
     return client
 
 
@@ -42,8 +49,22 @@ def connect_oauth2(
 ) -> IMAPClient:
     client = IMAPClient(host, port=port, ssl=use_tls, timeout=30)
     client.normalise_times = False
-    client.oauth2_login(username, access_token)
+    try:
+        client.oauth2_login(username, access_token)
+    except Exception:
+        with suppress(Exception):
+            client.shutdown()
+        raise
     return client
+
+
+def interrupt_socket(client: IMAPClient) -> None:
+    # IMAPClient.shutdown closes the buffered reader first. Interrupt the socket
+    # directly so a thread blocked in that reader can exit before it is closed.
+    try:
+        client.socket().shutdown(socket.SHUT_RDWR)
+    except AttributeError:
+        client.shutdown()
 
 
 def list_folders(client: IMAPClient) -> list[str]:

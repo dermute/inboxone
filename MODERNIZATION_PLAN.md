@@ -8,7 +8,7 @@ Use this roadmap to improve mail correctness, reliability, maintainability, usab
 | --- | --- |
 | Initial review of `7448fa6` | Complete |
 | 1. Correctness, security and privacy | Complete |
-| 2. Architecture and reliability | Pending |
+| 2. Architecture and reliability | Complete |
 | 3. UI and user experience | Pending |
 | 4. Performance | Pending |
 | Optional features | Awaiting individual requests |
@@ -93,15 +93,15 @@ Start with `backend/app/api/routes_messages.py` and `backend/app/services/imap_c
 
 ### 2.1 Backend service boundaries
 
-- [ ] Keep HTTP validation and response mapping in routes. Move shared mailbox mutations, message retrieval, attachment handling and outgoing orchestration into reusable services.
-- [ ] Keep protocol-specific behavior in IMAP, SMTP and Graph integrations. Standardize service errors and remove duplicate mutation paths.
-- [ ] Preserve public API compatibility and the safeguards established in Phase 1. Avoid wrapper classes with no distinct responsibility.
+- [x] Keep HTTP validation and response mapping in routes. Move shared mailbox mutations, message retrieval, attachment handling and outgoing orchestration into reusable services.
+- [x] Keep protocol-specific behavior in IMAP, SMTP and Graph integrations. Standardize service errors and remove duplicate mutation paths.
+- [x] Preserve public API compatibility and the safeguards established in Phase 1. Avoid wrapper classes with no distinct responsibility.
 
 ### 2.2 Connection and concurrency management
 
-- [ ] Provide a shared account coordination interface. Remove direct access to private worker locks from routes and search services.
-- [ ] Document lock ownership and acquisition order for sync, search, replacement and mutations. Keep independent accounts parallel.
-- [ ] Audit blocking operations, cancellation and connection cleanup. Test removal during active work, provider timeouts and lock release after failures.
+- [x] Provide a shared account coordination interface. Remove direct access to private worker locks from routes and search services.
+- [x] Document lock ownership and acquisition order for sync, search, replacement and mutations. Keep independent accounts parallel.
+- [x] Audit blocking operations, cancellation and connection cleanup. Test removal during active work, provider timeouts and lock release after failures.
 
 ### 2.3 Frontend state management
 
@@ -113,29 +113,29 @@ Start with `backend/app/api/routes_messages.py` and `backend/app/services/imap_c
 | Visible messages and counts | Derived selectors |
 | Refresh and invalidation | Live event handling |
 
-- [ ] Extract pure projection functions from `frontend/src/store/mailQueue.ts`. Separate queue execution from cache reconciliation.
-- [ ] Centralize query keys and invalidation rules. Remove duplicate state while preserving immediate feedback, batching and undo.
-- [ ] Test rapid read/unread toggles, delete and undo, failed batches, interleaved server events and concurrent accounts. Verify counts converge without double application.
+- [x] Extract pure projection functions from `frontend/src/store/mailQueue.ts`. Separate queue execution from cache reconciliation.
+- [x] Centralize query keys and invalidation rules. Remove duplicate state while preserving immediate feedback, batching and undo.
+- [x] Test rapid read/unread toggles, delete and undo, failed batches, interleaved server events and concurrent accounts. Verify counts converge without double application.
 
 ### 2.4 Search and filtering
 
-- [ ] Align cached and remote filtering, including all-folder searches, active accounts and explicit folder selection.
-- [ ] Preserve cancellation and expired-query recovery. Identify incomplete results and retain cached matches from unavailable folders.
-- [ ] Label bulk-action scope and disable **Mark all as read** during an active search.
-- [ ] Test pagination across accounts and folders, offline fallback, partial provider failure and stale search responses.
+- [x] Align cached and remote filtering, including all-folder searches, active accounts and explicit folder selection.
+- [x] Preserve cancellation and expired-query recovery. Identify incomplete results and retain cached matches from unavailable folders.
+- [x] Label bulk-action scope and disable **Mark all as read** during an active search.
+- [x] Test pagination across accounts and folders, offline fallback, partial provider failure and stale search responses.
 
 ### 2.5 Latest stable dependency and runtime policy
 
-- [ ] Use floating stable Python and Node.js Docker images. Resolve current stable frontend and backend packages without exact pins, restrictive upper bounds or dependency lockfiles.
-- [ ] Remove the existing frontend lockfile. Update Docker COPY instructions, replace `npm ci` with fresh installation and configure npm to avoid regenerating the lockfile. Align local development, Docker and CI.
-- [ ] Remove unused dependencies after checking usage. Update code and configuration for current stable releases, including any changes to private IMAPClient interfaces used in `imap_sync.py`.
-- [ ] Document the policy in the README. Address incompatibilities in code and tests. Obtain explicit user approval for exceptions.
+- [x] Use floating stable Python and Node.js Docker images. Resolve current stable frontend and backend packages without exact pins, restrictive upper bounds or dependency lockfiles.
+- [x] Remove the existing frontend lockfile. Update Docker COPY instructions, replace `npm ci` with fresh installation and configure npm to avoid regenerating the lockfile. Align local development, Docker and CI.
+- [x] Remove unused dependencies after checking usage. Update code and configuration for current stable releases, including any changes to private IMAPClient interfaces used in `imap_sync.py`.
+- [x] Document the policy in the README. Address incompatibilities in code and tests. Obtain explicit user approval for exceptions.
 
 ### 2.6 Continuous integration
 
-- [ ] Run backend tests, Ruff, frontend tests, TypeScript, production build and fake-API browser checks on pull requests and pushes to main.
-- [ ] Build and validate the Docker image. Gate publication on successful checks and retain the existing `latest` deployment workflow on main.
-- [ ] Schedule fresh compatibility builds to catch upstream changes. Ensure cached layers cannot hide dependency updates in these checks. Keep scheduled checks separate from publication.
+- [x] Run backend tests, Ruff, frontend tests, TypeScript, production build and fake-API browser checks on pull requests and pushes to main.
+- [x] Build and validate the Docker image. Gate publication on successful checks and retain the existing `latest` deployment workflow on main.
+- [x] Schedule fresh compatibility builds to catch upstream changes. Ensure cached layers cannot hide dependency updates in these checks. Keep scheduled checks separate from publication.
 
 **Phase gate** — Verify clean builds with freshly resolved stable packages, shared mutation and locking behavior, consistent search results and automated projection tests. Confirm failed checks block publication.
 
@@ -198,11 +198,13 @@ Run relevant checks during implementation and the full applicable suite at each 
 
 ```bash
 (cd backend && python -m pytest -q && ruff check .)
-(cd frontend && npm run build)
-(cd frontend && node scripts/verify-live-sync.cjs)
+(cd frontend && npm test && npm run typecheck && npm run build)
+(cd frontend && npx playwright-core install chromium && npm run test:browser)
+docker build --pull --no-cache -f docker/Dockerfile -t inboxone:verified .
+bash docker/verify-image.sh inboxone:verified
 ```
 
-The browser script needs the production build, Playwright and Chromium. See README verification instructions for `PLAYWRIGHT_MODULE` and `CHROMIUM_PATH`. Use the fake API. Include frontend unit tests once Phase 2 adds them.
+The browser script needs the production build, Playwright and Chromium. See README verification instructions for `PLAYWRIGHT_MODULE` and `CHROMIUM_PATH`. Use the fake API and synthetic mail.
 
 - [x] Verify Alembic on a clean database and on a disposable prior-version fixture. Check configuration, metadata, foreign keys and cleanup of obsolete records.
 - [x] Build the Docker image from a clean environment. Verify startup, migrations, public assets, SPA routing, login, fake-provider sync and graceful shutdown.
@@ -229,3 +231,15 @@ Copy this section for each handoff.
 - Verified fixture upgrades, retained metadata and configuration, foreign keys and cascade cleanup. Built a clean image with the Docker CLI backed by Podman. A disposable network-isolated container passed fresh migrations, startup, public assets, SPA and API routing, login, fake-provider sync and graceful shutdown.
 - No required checks skipped. Used synthetic data and fake providers throughout. Browser tests used Chromium with temporary runtime libraries. No real mail accounts or deployment changes.
 - Next unfinished task is Phase 2.1, pending a separate request.
+
+## Phase 2 session report — 2026-12-17
+
+- Started from `348ca7d` and completed Phase 2. The archived baseline passed 119 backend tests, Ruff, TypeScript, Vite and the full synthetic Chromium suite.
+- Moved message reads, mailbox mutations and outgoing mail orchestration into services. Shared account coordination covers replacement, removal, sync, search and mutations while independent accounts can proceed in parallel. Tests cover provider timeouts, cancellation cleanup, mutation conflicts and atomic flag responses.
+- Centralized query keys and invalidation. Separated optimistic projection, operation execution and cache reconciliation. Tests cover rapid toggles, independent overlapping undo, failed batches, interleaved count events and concurrent accounts.
+- Aligned local and remote search scope, retained cached results for unavailable folders, and kept cancellation and expired-query recovery. Scoped bulk actions and disabled folder-wide mark-as-read during search. Verified offline and partial provider failures and pagination across accounts and folders with 144 unique synthetic hits. Servers without SORT retain the documented UID-order fallback.
+- Resolved stable packages in clean environments without tracked lockfiles or exact package pins. Migrated Tailwind, TypeScript and backend test tooling for current releases. Verified QRESYNC, CONDSTORE and LIST-STATUS against IMAPClient 4.3.0 and added coverage for unsolicited FETCH responses outside the requested UID range.
+- The final clean image built successfully. All 124 backend tests passed under Python 3.15.3 in an isolated container, with Ruff and pip check passing. The migration tests exercised a prior-version fixture. The production image passed startup, fresh migration to revision 0008, static asset and SPA routing, login, fake-provider sync and graceful shutdown. Four Node tests, TypeScript, Vite and the full fake-API Chromium suite also passed.
+- The production JavaScript bundle grew from 645.17 kB to 829.57 kB minified and from 200.01 kB to 260.22 kB gzipped. Vite still reports the chunk size warning. Bundle attribution and optimization are deferred to Phase 4.
+- The workflow passed local actionlint and checks for its triggers, permissions, fresh image builds and publication prerequisites. Pull requests and weekly runs are configured for verification. A successful main push publishes the tested image after all jobs pass. Hosted execution and publication were not exercised in this session. All runtime checks used synthetic data and fake providers.
+- The next unfinished task is Phase 3.1, pending a separate request.

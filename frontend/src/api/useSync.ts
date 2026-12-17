@@ -1,3 +1,4 @@
+import { mailKeys } from "./mailKeys";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { api } from "./client";
@@ -21,7 +22,7 @@ export function useTriggerSync() {
         `/api/sync/trigger${accountId !== undefined ? `?account_id=${accountId}` : ""}`
       ),
     onSuccess: () => {
-      void cache.invalidateQueries({ queryKey: ["mailbox-query"] });
+      void cache.invalidateQueries({ queryKey: mailKeys.jobs });
     },
   });
 }

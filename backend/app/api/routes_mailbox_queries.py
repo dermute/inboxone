@@ -3,7 +3,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.core.security import require_session
-from app.db.models import Folder, Message
+from app.db.models import Account, Folder, Message
 from app.db.session import DBSession
 from app.schemas.message import MessageListPage, message_out
 from app.services import mailbox_queries
@@ -21,8 +21,6 @@ async def create_query(spec: mailbox_queries.QuerySpec, db: DBSession, request: 
             raise HTTPException(404, "Folder not found")
         if spec.account_id is not None and spec.account_id != folder.account_id:
             raise HTTPException(400, "Folder does not belong to account")
-        if spec.all_folders:
-            spec.account_id = folder.account_id
     query = await mailbox_queries.create(db, spec)
     if await request.is_disconnected():
         mailbox_queries.cancel(query.id)
@@ -42,12 +40,16 @@ async def query_page(query_id: str, db: DBSession, page: int = Query(default=0, 
     messages = (
         (
             await db.scalars(
-                select(Message).options(selectinload(Message.account)).where(Message.id.in_(ids))
+                select(Message)
+                .options(selectinload(Message.account))
+                .where(Message.id.in_(ids), Message.account.has(Account.is_active.is_(True)))
             )
         ).all()
         if ids
         else []
     )
+    if mailbox_queries.get(query_id) is not query:
+        raise HTTPException(410, "These results have expired. Refresh to search again.")
     by_id = {message.id: message for message in messages}
     return MessageListPage(
         items=[message_out(by_id[mid]) for mid in ids if mid in by_id],

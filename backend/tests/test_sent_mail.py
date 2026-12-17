@@ -16,7 +16,7 @@ from app.api import routes_messages
 from app.core.security import require_session
 from app.db.models import Account, Folder, Message
 from app.db.session import Base, get_db
-from app.services import imap_client, outgoing_mail, smtp_client
+from app.services import imap_client, mailbox_messages, outgoing_mail, smtp_client
 
 
 @pytest.fixture
@@ -30,7 +30,9 @@ def mailbox(monkeypatch):
     send_basic_auth = smtp_client.send_basic_auth
     monkeypatch.setattr(outgoing_mail, "open_imap_connection", connect)
     monkeypatch.setattr(smtp_client, "send_basic_auth", send)
-    return SimpleNamespace(client=client, connect=connect, send=send, send_basic_auth=send_basic_auth)
+    return SimpleNamespace(
+        client=client, connect=connect, send=send, send_basic_auth=send_basic_auth
+    )
 
 
 @pytest_asyncio.fixture
@@ -80,9 +82,7 @@ async def api():
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
-            yield SimpleNamespace(
-                client=client, db=db, accounts=accounts, original=original
-            )
+            yield SimpleNamespace(client=client, db=db, accounts=accounts, original=original)
     await engine.dispose()
 
 
@@ -192,7 +192,9 @@ async def test_partial_smtp_acceptance_and_failed_sent_copy(api, mailbox, monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["reply", "forward"])
-async def test_complete_smtp_refusal_does_not_save_or_mark_answered(api, mailbox, monkeypatch, action):
+async def test_complete_smtp_refusal_does_not_save_or_mark_answered(
+    api, mailbox, monkeypatch, action
+):
     recipients = ["recipient@example.com", "cc@example.com", "hidden@example.com"]
     refusal = SMTPRecipientsRefused(
         [SMTPRecipientRefused(550, "Recipient unavailable", address) for address in recipients]
@@ -219,8 +221,9 @@ async def test_failures_do_not_save_unsent_mail(api, mailbox, failure):
     else:
         mailbox.send.side_effect = RuntimeError("SMTP unavailable")
 
-    with pytest.raises(RuntimeError, match="unavailable"):
-        await send_message(api, "reply")
+    response = await send_message(api, "reply")
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Could not submit message to the mail server"}
 
     mailbox.client.append.assert_not_called()
     assert not api.original.is_answered
@@ -270,11 +273,11 @@ async def test_gmail_relies_on_provider_copy(api, mailbox, action):
 async def test_microsoft_uses_graph_sent_storage(api, mailbox, monkeypatch, action):
     api.accounts[0].protocol = "oauth_microsoft"
     await api.db.commit()
-    monkeypatch.setattr(routes_messages, "get_graph_token", AsyncMock(return_value="test-token"))
+    monkeypatch.setattr(outgoing_mail, "get_graph_token", AsyncMock(return_value="test-token"))
     post = AsyncMock(return_value=httpx.Response(202, request=httpx.Request("POST", "http://test")))
     graph = AsyncMock()
     graph.__aenter__.return_value.post = post
-    monkeypatch.setattr(routes_messages.graph_client.httpx, "AsyncClient", Mock(return_value=graph))
+    monkeypatch.setattr(outgoing_mail.graph_client.httpx, "AsyncClient", Mock(return_value=graph))
 
     response = await send_message(api, action)
 
@@ -299,7 +302,9 @@ def test_sent_folder_discovery(folders, expected):
     client.list_folders.side_effect = lambda **kwargs: [
         folder for folder in folders if "pattern" not in kwargs or folder[2] == kwargs["pattern"]
     ]
-    client.find_special_folder.side_effect = lambda flag: IMAPClient.find_special_folder(client, flag)
+    client.find_special_folder.side_effect = lambda flag: IMAPClient.find_special_folder(
+        client, flag
+    )
 
     assert imap_client.ensure_sent_folder(client) == expected
     client.create_folder.assert_not_called()
@@ -329,11 +334,11 @@ async def test_download_preserves_attachment(api, monkeypatch, filename):
     mime.set_content("See attachment")
     data = b"\0\xff\x01\r\n"
     mime.add_attachment(data, maintype="application", subtype="pdf", filename=filename)
-    monkeypatch.setattr(routes_messages, "_fetch_raw", AsyncMock(return_value=mime.as_bytes()))
+    monkeypatch.setattr(mailbox_messages, "_fetch_raw", AsyncMock(return_value=mime.as_bytes()))
     path = f"/api/messages/{api.original.id}"
     detail = (await api.client.get(path, params={"mark_seen": "false"})).json()
     assert detail["reply_to"] == ["other@example.test"]
-    attachment, = detail["attachments"]
+    (attachment,) = detail["attachments"]
     assert attachment["filename"] == filename
     response = await api.client.get(f"{path}/attachments/{attachment['part_index']}")
     assert response.content == data

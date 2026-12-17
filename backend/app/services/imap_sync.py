@@ -168,7 +168,7 @@ def changed_flags(client, highest_uid: int, modseq: int | None) -> dict[int, tup
     return {
         uid: row[b"FLAGS"]
         for uid, row in parse_fetch_response(data, client.normalise_times, True).items()
-        if b"FLAGS" in row
+        if 1 <= uid <= highest_uid and b"FLAGS" in row
     }
 
 

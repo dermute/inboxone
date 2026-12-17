@@ -8,9 +8,9 @@ from sqlalchemy import select
 from test_folder_sync import Mailbox, folders
 from test_folder_sync import mail as mailbox_fixture
 
-from app.api import routes_messages, routes_oauth_ms
+from app.api import routes_oauth_ms
 from app.db.models import Account, Folder, Message, Protocol
-from app.services import imap_client, oauth_microsoft
+from app.services import imap_client, mailbox_messages, oauth_microsoft
 from app.sync import requests, worker
 from app.sync.mailbox_state import replacing
 
@@ -86,7 +86,7 @@ async def test_replacement_during_sync_isolates_overlapping_uids(mail, monkeypat
     monkeypatch.setattr(replacement, "fetch", fetch)
     monkeypatch.setattr(original, "shutdown", lambda: None, raising=False)
     monkeypatch.setattr(worker, "open_imap_connection", connect)
-    monkeypatch.setattr(routes_messages, "open_imap_connection", connect)
+    monkeypatch.setattr(mailbox_messages, "open_imap_connection", connect)
     stale_sync = requests.request_sync(mail.account_id)
     async with asyncio.timeout(5):
         await opening.wait()
@@ -210,3 +210,98 @@ async def test_oauth_reconnect_checks_stable_principal_and_retains_previous_cach
         assert account.imap_username == username
         assert account.oauth_token_cache_enc == renewed
         assert account.mailbox_revision == 0
+
+
+@pytest.mark.asyncio
+async def test_removal_waits_for_active_message_work_and_expires_search(mail, monkeypatch):
+    from app.sync.mailbox_state import mailbox_lock
+
+    await worker.sync_account(mail.account_id)
+    async with mail.factory() as db:
+        message_id = await db.scalar(select(Message.id).order_by(Message.id).limit(1))
+    query = await mail.client.post("/api/mailbox-queries", json={"account_id": mail.account_id})
+    query_id = query.json()["id"]
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def open_message(_db, _account):
+        entered.set()
+        await release.wait()
+        return mail.mailbox
+
+    monkeypatch.setattr(mailbox_messages, "open_imap_connection", open_message)
+    message = asyncio.create_task(mail.client.get(f"/api/messages/{message_id}?mark_seen=false"))
+    async with asyncio.timeout(5):
+        await entered.wait()
+        removal = asyncio.create_task(mail.client.delete(f"/api/accounts/{mail.account_id}"))
+        try:
+            while mail.account_id not in replacing:
+                await asyncio.sleep(0)
+            assert not removal.done()
+        finally:
+            release.set()
+        assert (await message).status_code == 200
+        assert (await removal).status_code == 200
+
+    assert not mailbox_lock(mail.account_id).locked()
+    assert (await mail.client.get(f"/api/mailbox-queries/{query_id}")).status_code == 410
+    assert (await mail.client.get(f"/api/messages/{message_id}")).status_code == 404
+    async with mail.factory() as db:
+        assert await db.get(Account, mail.account_id) is None
+        assert await db.scalar(select(Message.id)) is None
+
+
+@pytest.mark.asyncio
+async def test_provider_timeout_closes_socket_and_releases_mailbox(mail, monkeypatch):
+    from unittest.mock import Mock
+
+    from app.sync.mailbox_state import mailbox_lock
+
+    await worker.sync_account(mail.account_id)
+    async with mail.factory() as db:
+        message_id = await db.scalar(select(Message.id).order_by(Message.id).limit(1))
+
+    logout = Mock()
+    monkeypatch.setattr(mail.mailbox, "logout", logout)
+    with monkeypatch.context() as failed:
+        failed.setattr(mail.mailbox, "fetch", Mock(side_effect=TimeoutError("Timed out")))
+        response = await mail.client.get(f"/api/messages/{message_id}?mark_seen=false")
+    assert response.status_code == 502
+    logout.assert_called_once()
+    assert not mailbox_lock(mail.account_id).locked()
+    assert (await mail.client.get(f"/api/messages/{message_id}?mark_seen=false")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_cancellation_drains_provider_work_before_releasing_mailbox():
+    from threading import Event
+
+    from app.services.account_connection import run_imap_call
+    from app.sync.mailbox_state import mailbox_lock
+
+    entered = asyncio.Event()
+    release = Event()
+    drained = Event()
+    loop = asyncio.get_running_loop()
+    client = Mailbox()
+
+    def blocked_fetch():
+        loop.call_soon_threadsafe(entered.set)
+        release.wait(5)
+        drained.set()
+        raise TimeoutError("Socket interrupted")
+
+    client.shutdown = release.set
+
+    async def work():
+        async with mailbox_lock(900001):
+            await run_imap_call(client, blocked_fetch)
+
+    task = asyncio.create_task(work())
+    async with asyncio.timeout(5):
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        async with mailbox_lock(900001):
+            assert drained.is_set()

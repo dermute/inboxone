@@ -10,24 +10,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core import activity
-from app.core.config import get_settings
 from app.db.models import Account, Folder, Message
 from app.db.session import async_session_factory
 from app.services import imap_client, imap_sync
-from app.services.account_connection import open_imap_connection
+from app.services.account_connection import (
+    close_imap_connection,
+    open_imap_connection,
+    run_imap_call,
+)
 from app.services.mail_parser import parse_header_block
 from app.sync import live
-from app.sync.mailbox_state import replacing
+from app.sync.mailbox_state import mailbox_lock, replacing, sync_slot
 
 logger = logging.getLogger(__name__)
-_sync_semaphore = asyncio.Semaphore(get_settings().max_concurrent_syncs)
-_account_locks: dict[int, asyncio.Lock] = {}
 priority_folders: dict[int, set[int]] = {}
 SYNC_BATCH_SIZE = 200
 
 
 async def _discover_folders(client, db: AsyncSession, account: Account) -> list[int]:
-    paths = set(await asyncio.to_thread(imap_client.list_folders, client))
+    paths = set(await run_imap_call(client, imap_client.list_folders, client))
     existing = {folder.imap_path: folder for folder in account.folders}
     folders, changed = [], False
     for path in sorted(paths):
@@ -168,7 +169,7 @@ async def _apply_flags(db, folder_id, flags) -> bool:
 async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folder) -> bool:
     """One bounded pass. Return True when another new-mail batch is needed."""
     started = time.monotonic()
-    status = await asyncio.to_thread(imap_sync.folder_status, client, folder.imap_path)
+    status = await run_imap_call(client, imap_sync.folder_status, client, folder.imap_path)
     previous_total = folder.last_sync_count
     changed = apply_status(folder, status)
     validity = status[b"UIDVALIDITY"]
@@ -196,7 +197,8 @@ async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folde
         ).all()
     )
     await db.commit()
-    selection = await asyncio.to_thread(
+    selection = await run_imap_call(
+        client,
         imap_sync.select_for_sync,
         client,
         folder.imap_path,
@@ -220,11 +222,11 @@ async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folde
         not selection.resynchronized
         and (uidnext != folder.last_uidnext or status.get(b"MESSAGES") != previous_total)
     ):
-        snapshot = sorted(await asyncio.to_thread(client.search, ["ALL"]))
+        snapshot = sorted(await run_imap_call(client, client.search, ["ALL"]))
         changed = await _delete_uids(db, folder.id, set(known) - set(snapshot)) or changed
     if initial:
         if snapshot is None:
-            snapshot = sorted(await asyncio.to_thread(client.search, ["ALL"]))
+            snapshot = sorted(await run_imap_call(client, client.search, ["ALL"]))
         cutoff = (selected_next - 1) if selected_next else max(snapshot, default=0)
         folder.notification_uid = cutoff
         candidates = snapshot[-SYNC_BATCH_SIZE:]
@@ -238,8 +240,8 @@ async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folde
         else:
             upper = selected_next - 1 if selected_next else "*"
             candidates = sorted(
-                await asyncio.to_thread(
-                    client.search, ["UID", f"{folder.last_seen_uid + 1}:{upper}"]
+                await run_imap_call(
+                    client, client.search, ["UID", f"{folder.last_seen_uid + 1}:{upper}"]
                 )
             )
             candidates = [uid for uid in candidates if uid > folder.last_seen_uid]
@@ -252,8 +254,8 @@ async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folde
         )
 
     if candidates:
-        headers = await asyncio.to_thread(
-            imap_client.fetch_headers, client, folder.imap_path, candidates, selected=True
+        headers = await run_imap_call(
+            client, imap_client.fetch_headers, client, folder.imap_path, candidates, selected=True
         )
         changed = await cache_headers(db, folder, headers, notifications=not initial) or changed
     folder.last_seen_uid = max(folder.last_seen_uid, target_uid)
@@ -262,8 +264,8 @@ async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folde
         changed = await _apply_flags(db, folder.id, selection.flags) or changed
         changed = await _delete_uids(db, folder.id, selection.vanished) or changed
     elif not reset and selection.mode != "basic" and selected_modseq:
-        flags = await asyncio.to_thread(
-            imap_sync.changed_flags, client, max(known, default=0), folder.highest_modseq
+        flags = await run_imap_call(
+            client, imap_sync.changed_flags, client, max(known, default=0), folder.highest_modseq
         )
         changed = await _apply_flags(db, folder.id, flags) or changed
     elif known:
@@ -271,8 +273,8 @@ async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folde
         batch = [uid for uid in known if uid > folder.reconcile_after_uid][:SYNC_BATCH_SIZE]
         if not batch:
             batch = known[:SYNC_BATCH_SIZE]
-        flags = await asyncio.to_thread(
-            imap_client.fetch_flags, client, folder.imap_path, batch, selected=True
+        flags = await run_imap_call(
+            client, imap_client.fetch_flags, client, folder.imap_path, batch, selected=True
         )
         changed = await _apply_flags(db, folder.id, flags) or changed
         changed = await _delete_uids(db, folder.id, set(batch) - set(flags)) or changed
@@ -307,7 +309,7 @@ async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folde
 async def sync_account(
     account_id: int, folder_ids: set[int] | None = None, discover: bool = True
 ) -> None:
-    lock = _account_locks.setdefault(account_id, asyncio.Lock())
+    lock = mailbox_lock(account_id)
     async with async_session_factory() as db:
         errors, client, account, cancelled = [], None, None, False
         revision = None
@@ -328,7 +330,7 @@ async def sync_account(
                 folder_ids=folder_ids,
                 state="queued",
             ):
-                async with lock, _sync_semaphore:
+                async with lock, sync_slot:
                     current_revision = await db.scalar(
                         select(Account.mailbox_revision).where(Account.id == account_id)
                     )
@@ -365,7 +367,7 @@ async def sync_account(
                     priority_folders.get(account_id, set()).discard(folder_id)
                     path = folder.imap_path
                     try:
-                        async with lock, _sync_semaphore:
+                        async with lock, sync_slot:
                             await db.refresh(folder)
                             with activity.track(
                                 f"Syncing {path}…",
@@ -394,9 +396,12 @@ async def sync_account(
                     )
                     await db.commit()
                     if imap_sync.supports(client, "LIST-STATUS"):
-                        async with lock, _sync_semaphore:
-                            statuses = await asyncio.to_thread(
-                                imap_sync.folder_statuses, client, [f.imap_path for f in targets]
+                        async with lock, sync_slot:
+                            statuses = await run_imap_call(
+                                client,
+                                imap_sync.folder_statuses,
+                                client,
+                                [f.imap_path for f in targets],
                             )
                             counts_changed = False
                             for folder in targets:
@@ -408,9 +413,9 @@ async def sync_account(
                     else:
                         counts_changed = False
                         for folder in targets:
-                            async with lock, _sync_semaphore:
-                                status = await asyncio.to_thread(
-                                    imap_sync.folder_status, client, folder.imap_path
+                            async with lock, sync_slot:
+                                status = await run_imap_call(
+                                    client, imap_sync.folder_status, client, folder.imap_path
                                 )
                                 counts_changed = apply_status(folder, status) or counts_changed
                                 await db.commit()
@@ -432,10 +437,7 @@ async def sync_account(
             await db.rollback()
         finally:
             if client is not None:
-                try:
-                    await asyncio.to_thread(client.logout)
-                except Exception:
-                    logger.debug("Logout failed for account %s", account_id, exc_info=True)
+                await close_imap_connection(client)
             if not cancelled and account_id not in replacing and (account is not None or errors):
                 status = update(Account).where(Account.id == account_id)
                 if revision is not None:

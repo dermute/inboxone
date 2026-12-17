@@ -3,14 +3,16 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { useEffect, useMemo, useState } from "react";
 
 import { useProjectedAccounts } from "../api/useAccounts";
+import { mailKeys } from "../api/mailKeys";
 import { api } from "../api/client";
 import { cachedMessageSummary, useMessages } from "../api/useMessages";
-import type { MessageDetail, MessageListPage, MessageSummary } from "../api/types";
+import type { MessageDetail, MessageListPage } from "../api/types";
 import AccountFilterRail from "../components/AccountFilterRail";
 import ComposeModal from "../components/ComposeModal";
 import MessageList from "../components/MessageList";
 import MessageReadingPane from "../components/MessageReadingPane";
-import { enqueueDelete, enqueueMarkAll, enqueueSeen, hasUnreadIntent, markAllPending, projectMessages, useMailQueue } from "../store/mailQueue";
+import { enqueueDelete, enqueueMarkAll, enqueueSeen, useMailQueue } from "../store/mailQueue";
+import { markAllPending, selectVisibleMessages } from "../store/mailProjection";
 import { toast } from "../store/toastStore";
 import { useUiStore } from "../store/uiStore";
 
@@ -53,44 +55,32 @@ export default function InboxPage() {
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
 
+  const searching = Boolean(searchQuery.trim() || debouncedSearch);
   const filters = useMemo(() => ({
     accountId: selectedAccountId,
     folderId: selectedFolderId,
     unreadOnly,
     search: debouncedSearch,
-    allFolders: allFolders && debouncedSearch.length > 0,
+    allFolders: selectedFolderId === null && allFolders && debouncedSearch.length > 0,
   }), [selectedAccountId, selectedFolderId, unreadOnly, debouncedSearch, allFolders]);
   const messagesQuery = useMessages(filters);
   const [railOpen, setRailOpen] = useState(false);
 
   const messages = useMemo(() => {
-    const byId = new Map<number, MessageSummary>();
-    for (const page of messagesQuery.data?.pages ?? []) {
-      for (const message of page.items) {
-        if (!byId.has(message.id)) byId.set(message.id, message);
-      }
-    }
-    const previousSize = byId.size;
+    const unfilteredPages: MessageListPage[] = [];
     if (filters.unreadOnly) {
       const unfiltered = { ...filters, unreadOnly: false };
       const snapshots = cache.getQueriesData<InfiniteData<MessageListPage>>({
-        queryKey: ["mailbox-pages", unfiltered],
+        queryKey: mailKeys.pages(unfiltered),
       });
-      const local = cache.getQueryData<InfiniteData<MessageListPage>>(["messages", unfiltered]);
+      const local = cache.getQueryData<InfiniteData<MessageListPage>>(mailKeys.local(unfiltered, messagesQuery.membership));
       for (const data of [...snapshots.map(([, data]) => data), local]) {
-        for (const page of data?.pages ?? []) {
-          for (const message of page.items) {
-            if (!byId.has(message.id) && hasUnreadIntent(message, queue)) byId.set(message.id, message);
-          }
-        }
+        unfilteredPages.push(...(data?.pages ?? []));
       }
     }
-    const projected = projectMessages(Array.from(byId.values()), queue)
-      .filter((message) => !filters.unreadOnly || !message.is_seen);
-    if (byId.size !== previousSize) projected.sort((a, b) =>
-      (b.date_sent ?? "").localeCompare(a.date_sent ?? "") || b.id - a.id);
-    return projected;
-  }, [cache, filters, messagesQuery.data, queue]);
+    const folderIds = new Set(messagesQuery.membership.split(",").filter(Boolean).map(Number));
+    return selectVisibleMessages(messagesQuery.data?.pages ?? [], unfilteredPages, folderIds, filters.unreadOnly, queue);
+  }, [cache, filters, messagesQuery.data, messagesQuery.membership, queue]);
   const markAllTargets = accounts.flatMap((account) => {
     if (!account.is_active || (selectedAccountId !== null && account.id !== selectedAccountId)) return [];
     const folderIds = account.folders.filter((folder) =>
@@ -98,6 +88,10 @@ export default function InboxPage() {
     ).map((folder) => folder.id);
     return folderIds.length ? [{ accountId: account.id, folderId: selectedFolderId, folderIds }] : [];
   });
+  const selectedAccount = accounts.find((account) => account.id === selectedAccountId);
+  const selectedFolder = selectedAccount?.folders.find((folder) => folder.id === selectedFolderId);
+  const bulkScope = selectedFolder ? `${selectedAccount?.name} / ${selectedFolder.display_name || selectedFolder.imap_path}` :
+    selectedAccount ? `${selectedAccount.name} inboxes` : "All active inboxes";
   const targetFolderIds = new Set(markAllTargets.flatMap((target) => target.folderIds));
   useEffect(() => {
     if (selectedFolderId !== null && projectedAccounts && !projectedAccounts.some((account) =>
@@ -154,12 +148,15 @@ export default function InboxPage() {
           selectedId={selectedMessageId}
           onSelect={setSelectedMessageId}
           onLoadMore={() => messagesQuery.fetchNextPage()}
-          hasMore={!!messagesQuery.hasNextPage}
+          hasMore={!!messagesQuery.hasNextPage && !messagesQuery.isFetching}
           isLoading={messagesQuery.isLoading}
           checking={messagesQuery.checking}
           progress={messagesQuery.progress}
           warning={messagesQuery.warning}
           allFolders={allFolders}
+          canSearchAllFolders={selectedFolderId === null}
+          searching={searching}
+          bulkScope={bulkScope}
           onAllFoldersChange={setAllFolders}
           hasUnread={accounts.some((account) => account.folders.some((folder) =>
             targetFolderIds.has(folder.id) && folder.unread_count > 0))}
@@ -177,7 +174,7 @@ export default function InboxPage() {
             const message = cachedMessageSummary(cache, id) ?? messages.find((item) => item.id === id);
             if (message) enqueueSeen(message, seen);
           }}
-          onMarkAllRead={() => enqueueMarkAll(markAllTargets)}
+          onMarkAllRead={() => { if (!searching) enqueueMarkAll(markAllTargets); }}
           markAllPending={markAllPending(queue, selectedAccountId, selectedFolderId)}
           onDelete={handleDelete}
           onOpenRail={() => setRailOpen(true)}

@@ -16,6 +16,9 @@ export default function MessageList({
   progress,
   warning,
   allFolders,
+  canSearchAllFolders,
+  searching,
+  bulkScope,
   onAllFoldersChange,
   hasUnread,
   searchQuery,
@@ -38,6 +41,9 @@ export default function MessageList({
   progress: string | null;
   warning: string | null;
   allFolders: boolean;
+  canSearchAllFolders: boolean;
+  searching: boolean;
+  bulkScope: string;
   onAllFoldersChange: (value: boolean) => void;
   hasUnread: boolean;
   searchQuery: string;
@@ -134,13 +140,17 @@ export default function MessageList({
         </label>
         <button
           onClick={onMarkAllRead}
-          disabled={!hasUnread || markAllPending}
+          disabled={!hasUnread || markAllPending || searching}
+          aria-describedby="mark-all-scope"
           className="shrink-0 text-xs font-medium text-indigo-600 hover:text-indigo-800 disabled:cursor-default disabled:text-gray-400 dark:text-indigo-400 dark:hover:text-indigo-300 dark:disabled:text-gray-600"
         >
           Mark all as read
         </button>
       </div>
-      {searchQuery && <label className="flex items-center gap-2 px-4 py-2 text-xs text-gray-600 dark:text-gray-300">
+      <p id="mark-all-scope" className="px-4 py-1 text-xs text-gray-600 dark:text-gray-300">
+        {searching ? "Mark all as read is unavailable during search." : bulkScope}
+      </p>
+      {searchQuery && canSearchAllFolders && <label className="flex items-center gap-2 px-4 py-2 text-xs text-gray-600 dark:text-gray-300">
         <input type="checkbox" checked={allFolders} onChange={(event) => onAllFoldersChange(event.target.checked)} />
         Search all folders
       </label>}

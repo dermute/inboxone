@@ -16,9 +16,7 @@ dependencies = [
     "cryptography>=43.0",
     "bcrypt>=4.0",
     "itsdangerous>=2.2",
-    "apscheduler>=3.10",
     "pydantic-settings>=2.5",
-    "python-multipart>=0.0.12",
 ]
 
 [project.optional-dependencies]
@@ -38,3 +36,6 @@ include = ["app*"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"

@@ -23,6 +23,7 @@ let items = [];
 let activities = [];
 let pagination = false;
 let failedQuery = false;
+let expireSearchOnce = false;
 let refreshSeconds = 900;
 const failures = new Set();
 const batchFailures = new Set();
@@ -34,10 +35,8 @@ const batchHolds = new Map();
 let capturedAccounts;
 function holdAccountsResponse() {
   let release;
-  let capture;
-  const captured = new Promise((resolve) => { capture = resolve; });
-  capturedAccounts = { capture, ready: new Promise((resolve) => { release = resolve; }) };
-  return { captured, release };
+  capturedAccounts = { ready: new Promise((resolve) => { release = resolve; }) };
+  return { captured: () => capturedAccounts === undefined, release };
 }
 function holdBatch(accountId) {
   let release;
@@ -88,11 +87,13 @@ function summary(id, subject, folder_id = 1, accountId = 1) {
     has_attachments: false, snippet: "Test" };
 }
 const ancient = summary(20, "Ancient invoice", 4);
+const cachedOnly = summary(21, "Ancient cached copy", 2);
+const crossAccount = summary(22, "Ancient second account", 3, 2);
 const older = summary(99, "Older mail", 2);
 function includesFolder(spec, owner, folder) {
-  if (spec.account_id && owner.id !== Number(spec.account_id)) return false;
-  if (spec.all_folders) return true;
-  return spec.folder_id ? folder.id === Number(spec.folder_id) : folder.is_inbox;
+  if (!owner.is_active || (spec.account_id && owner.id !== Number(spec.account_id))) return false;
+  if (spec.folder_id) return folder.id === Number(spec.folder_id);
+  return spec.all_folders || folder.is_inbox;
 }
 function matching(spec, values) {
   const term = (spec.search || "").toLowerCase();
@@ -151,7 +152,6 @@ const server = http.createServer(async (req, res) => {
     if (capturedAccounts) {
       const gate = capturedAccounts;
       capturedAccounts = undefined;
-      gate.capture();
       await gate.ready;
     }
   }
@@ -170,18 +170,25 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "DELETE") { queries.delete(id); body = { cancelled: true }; }
     else {
       const job = queries.get(id);
-      if (!job) { res.writeHead(410, { "Content-Type": "application/json" }); res.end(JSON.stringify({ detail: "Expired" })); return; }
+      if (job?.spec.search === "Ancient" && job.spec.all_folders && expireSearchOnce) {
+        expireSearchOnce = false;
+        queries.delete(id);
+      }
+      if (!queries.has(id)) { res.writeHead(410, { "Content-Type": "application/json" }); res.end(JSON.stringify({ detail: "Expired" })); return; }
       const page = Number(url.searchParams.get("page") || 0);
       const values = [...items, ancient, older];
       const pending = job.spec.search === "Slow";
       const folders = accounts.flatMap((owner) =>
         owner.folders.filter((folder) => includesFolder(job.spec, owner, folder)));
+      const mixed = job.spec.search === "Ancient" && job.spec.all_folders;
+      const errors = failedQuery ? folders : mixed ? folders.filter(({ id }) => id === 2) : [];
+      const results = matching(job.spec, [ancient, cachedOnly, crossAccount]);
       body = {
-        items: pending || failedQuery ? [] : page === 1 ? matching(job.spec, [older]).filter(({ id }) => !removedMessages.has(id)) : job.ids.map((id) => values.find((item) => item.id === id)).filter(Boolean),
-        next_cursor: !pending && page === 0 && job.paginate ? "1" : null,
-        query_status: pending ? "pending" : failedQuery ? "partial" : "complete",
+        items: mixed && !failedQuery ? results.slice(page, page + 1) : pending || failedQuery ? [] : page === 1 ? matching(job.spec, [older]).filter(({ id }) => !removedMessages.has(id)) : job.ids.map((id) => values.find((item) => item.id === id)).filter(Boolean),
+        next_cursor: mixed && !failedQuery && page + 1 < results.length ? String(page + 1) : !pending && page === 0 && job.paginate ? "1" : null,
+        query_status: pending ? "pending" : errors.length ? "partial" : "complete",
         folders_checked: pending ? 0 : folders.length, folders_total: folders.length,
-        errors: failedQuery ? folders.map((folder) => ({ folder_id: folder.id, name: folder.display_name })) : [],
+        errors: errors.map((folder) => ({ folder_id: folder.id, name: folder.display_name })),
       };
     }
   } else if (url.pathname === "/api/messages/batch") {
@@ -249,7 +256,8 @@ const server = http.createServer(async (req, res) => {
     items: url.searchParams.has("notifications_only") ? notifications : matching({
       account_id: url.searchParams.get("account_id"), folder_id: url.searchParams.get("folder_id"),
       search: url.searchParams.get("search"), unread_only: url.searchParams.has("unread_only"),
-    }, items), next_cursor: null,
+      all_folders: url.searchParams.get("all_folders") === "true",
+    }, [...items, cachedOnly]), next_cursor: null,
   };
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify(body));
@@ -455,13 +463,35 @@ async function checkMailPrivacy(page) {
     await page.getByRole("status").filter({ hasText: "Searching mail…" }).waitFor();
     const slow = queryRequests.findLast((request) => request.search === "Slow");
     await search.fill("Ancient");
-    await page.getByText("No messages match these filters.", { exact: true }).waitFor();
-    assert(queryRequests.findLast((request) => request.search === "Ancient").all_folders === false);
+    await waitForFixture(() => queryRequests.some((request) => request.search === "Ancient"), "Archive search starts");
+    assert.equal(queryRequests.findLast((request) => request.search === "Ancient").folder_id, 2);
+    assert.equal(await page.getByRole("checkbox", { name: "Search all folders" }).count(), 0);
+    await page.getByRole("button", { name: "Mark all as read" }).isDisabled()
+      .then((disabled) => assert(disabled));
+
+    await page.getByRole("button", { name: /^All inboxes/ }).click();
+    await page.getByText("Ancient second account", { exact: true }).waitFor({ state: "hidden" });
+    expireSearchOnce = true;
     await page.getByRole("checkbox", { name: "Search all folders" }).check();
     await page.getByText("Ancient invoice", { exact: true }).waitFor();
-    assert(queryRequests.findLast((request) => request.search === "Ancient").all_folders === true);
+    await page.getByText("Ancient cached copy", { exact: true }).waitFor();
+    await page.getByText("Ancient second account", { exact: true }).waitFor();
+    await page.getByRole("alert").filter({ hasText: "Archive could not be checked" }).waitFor();
+    const allFolderJobs = queryRequests.filter((request) => request.search === "Ancient" && request.all_folders);
+    assert.equal(allFolderJobs.length, 2, "expired search starts a fresh job");
+    assert(calls.includes("GET /api/mailbox-queries/" + allFolderJobs[1].id + "?page=2"));
     assert(calls.includes("DELETE /api/mailbox-queries/" + slow.id), "superseded searches are cancelled");
+
+    failedQuery = true;
+    event("folder", { folder_id: 2 });
+    await page.getByText("Ancient invoice", { exact: true }).waitFor({ state: "hidden" });
+    await page.getByRole("alert").filter({ hasText: "Inbox, Archive, History, Other Inbox" }).waitFor();
+    await page.getByText("Ancient cached copy", { exact: true }).waitFor();
+    assert(calls.some((call) => call.startsWith("GET /api/messages?") &&
+      call.includes("search=Ancient&all_folders=true")));
+    failedQuery = false;
     await search.fill("");
+    await archive.click();
     await page.getByText("Historical import", { exact: true }).waitFor();
     await connected().waitFor();
 
@@ -594,16 +624,16 @@ async function checkMailPrivacy(page) {
 
     const stale = holdAccountsResponse();
     event("counts");
-    await stale.captured;
+    await waitForFixture(stale.captured, "the live event captured an account snapshot");
     const releaseFirst = holdBatch(1);
     batchFailures.add(34);
-    await deleteRow("Delete successful");
     await deleteRow("Undo this delete");
+    await page.getByRole("button", { name: "Undo", exact: true }).click();
+    await row("Undo this delete").waitFor();
+    await expectTitle(8);
+    await deleteRow("Delete successful");
     await deleteRow("Delete other account");
     await deleteRow("Delete failed");
-    await expectTitle(4);
-    await page.getByRole("button", { name: "Undo", exact: true }).nth(1).click();
-    await row("Undo this delete").waitFor();
     await expectTitle(5);
     await page.getByRole("link", { name: "Settings", exact: true }).click();
     await expectTitle(5);

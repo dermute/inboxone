@@ -6,6 +6,7 @@ worker) don't need to duplicate that branching logic.
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from imapclient import IMAPClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,8 +14,50 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import Account, Protocol
 from app.services import imap_client, oauth_microsoft
 
+logger = logging.getLogger(__name__)
 
-async def _persist_new_token_cache(db: AsyncSession, account: Account, new_cache: str | None) -> None:
+
+async def run_imap_call(client, operation, *args, **kwargs):
+    """Interrupt the socket and drain its thread before releasing mailbox ownership."""
+    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            await asyncio.to_thread(imap_client.interrupt_socket, client)
+        except Exception:
+            logger.debug("IMAP socket already closed during cancellation", exc_info=True)
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+async def close_imap_connection(client) -> None:
+    try:
+        await run_imap_call(client, client.logout)
+    except Exception:
+        logger.debug("IMAP logout failed", exc_info=True)
+        try:
+            await asyncio.to_thread(client.shutdown)
+        except Exception:
+            logger.debug("IMAP socket already closed", exc_info=True)
+
+
+async def _connect(operation, *args):
+    task = asyncio.create_task(asyncio.to_thread(operation, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            client = await task
+            await asyncio.to_thread(client.shutdown)
+        except Exception:
+            logger.debug("Cancelled IMAP connection already closed", exc_info=True)
+        raise
+
+
+async def _persist_new_token_cache(
+    db: AsyncSession, account: Account, new_cache: str | None
+) -> None:
     if new_cache is None:
         return
     account.oauth_token_cache_enc = new_cache
@@ -24,7 +67,7 @@ async def _persist_new_token_cache(db: AsyncSession, account: Account, new_cache
 
 async def open_imap_connection(db: AsyncSession, account: Account) -> IMAPClient:
     if account.protocol == Protocol.IMAP_BASIC.value:
-        return await asyncio.to_thread(
+        return await _connect(
             imap_client.connect_basic,
             account.imap_host,
             account.imap_port,
@@ -40,7 +83,7 @@ async def open_imap_connection(db: AsyncSession, account: Account) -> IMAPClient
             account.oauth_token_cache_enc,
         )
         await _persist_new_token_cache(db, account, new_cache)
-        return await asyncio.to_thread(
+        return await _connect(
             imap_client.connect_oauth2,
             account.imap_host or "outlook.office365.com",
             account.imap_port or 993,

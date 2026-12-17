@@ -1,3 +1,4 @@
+import { mailKeys } from "./mailKeys";
 import type { QueryClient } from "@tanstack/react-query";
 
 import { cancelMailboxQueue } from "../store/mailQueue";
@@ -15,23 +16,23 @@ export function mailboxReplaced(cache: QueryClient, accountId: number, revision:
 
   cancelMailboxQueue(accountId);
   const ui = useUiStore.getState();
-  const detail = cache.getQueryData<MessageDetail>(["messages", "detail", ui.selectedMessageId]);
+  const detail = cache.getQueryData<MessageDetail>(mailKeys.detail(ui.selectedMessageId));
   if (ui.selectedAccountId === accountId ||
     (ui.selectedAccountId === null && (!detail || detail.account_id === accountId))) {
     useUiStore.setState({ selectedFolderId: null, selectedMessageId: null });
   }
   if (ui.compose.open) {
-    const source = cache.getQueryData<MessageDetail>(["messages", "detail", ui.compose.sourceMessageId]);
+    const source = cache.getQueryData<MessageDetail>(mailKeys.detail(ui.compose.sourceMessageId));
     if (ui.compose.defaultAccountId === accountId || !source || source.account_id === accountId) {
       ui.closeCompose();
     }
   }
 
-  const accounts = cache.getQueryData<Account[]>(["accounts"]) ?? [];
+  const accounts = cache.getQueryData<Account[]>(mailKeys.accounts) ?? [];
   const event = { type: "folder", account_id: accountId };
   cache.removeQueries({ predicate: (query) => {
     const key = query.queryKey;
-    if (key[0] === "messages" && key[1] === "detail") {
+    if (key[0] === mailKeys.messages[0] && key[1] === "detail") {
       const row = query.state.data as MessageDetail | undefined;
       return !row || row.account_id === accountId;
     }
@@ -40,8 +41,8 @@ export function mailboxReplaced(cache: QueryClient, accountId: number, revision:
   void cache.resetQueries({ predicate: (query) => {
     const key = query.queryKey;
     return affectsMailQuery(key, event, accounts) ||
-      (key[0] === "accounts" && key[1] === accountId);
+      (key[0] === mailKeys.accounts[0] && key[1] === accountId);
   } });
-  void cache.invalidateQueries({ queryKey: ["accounts"] });
+  void cache.invalidateQueries({ queryKey: mailKeys.accounts });
   void cache.invalidateQueries({ queryKey: ["connections"] });
 }

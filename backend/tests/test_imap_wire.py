@@ -41,7 +41,10 @@ class ImapHandler(socketserver.StreamRequestHandler):
                     )
             elif command == b"UID":
                 assert argument.startswith(b"FETCH ")
-                self.wfile.write(b"* 1 FETCH (UID 1 FLAGS (\\Flagged) MODSEQ (29))\r\n")
+                self.wfile.write(
+                    b"* 1 FETCH (UID 1 FLAGS (\\Flagged) MODSEQ (29))\r\n"
+                    b"* 5 FETCH (UID 5 FLAGS (\\Seen) MODSEQ (30))\r\n"
+                )
             elif command == b"LIST":
                 self.wfile.write(
                     b'* LIST () "/" "Archive/&APg-"\r\n'

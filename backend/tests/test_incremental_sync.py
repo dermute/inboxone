@@ -71,11 +71,11 @@ async def test_all_folders_search_is_explicit_and_does_not_import_unmatched_hist
     await worker.sync_account(mail.account_id, set(), True)  # discovery and counts only
     found = await folders(mail)
     inbox_id = found["INBOX"]["id"]
-    result = await page(mail, await start(mail, folder_id=inbox_id, search="Mail 500"))
-    assert result["items"] == []
     result = await page(
         mail, await start(mail, folder_id=inbox_id, search="Mail 500", all_folders=True)
     )
+    assert result["items"] == []
+    result = await page(mail, await start(mail, search="Mail 500", all_folders=True))
     assert any(item["subject"] == "Mail 500" for item in result["items"])
     assert result["folders_checked"] == result["folders_total"] == 2
     assert all(item["folder_id"] == found["Archive"]["id"] for item in result["items"])
@@ -446,3 +446,65 @@ async def test_remote_pages_handle_missing_dates_with_mixed_internaldate_timezon
     inbox_id = (await folders(mail))["INBOX"]["id"]
     result = await page(mail, await start(mail, folder_id=inbox_id))
     assert result["query_status"] == "complete" and len(result["items"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_search_pages_merge_remote_and_unavailable_cached_folders(mail, monkeypatch):
+    primary = mail.mailbox
+    primary.folders = {"INBOX": {1: ()}, "Archive": {uid: () for uid in range(2, 85)}}
+    secondary = Mailbox()
+    secondary.folders = {
+        "INBOX": {uid: () for uid in range(85, 145)},
+        "Archive": {145: (b"\\Seen",)},
+    }
+    inactive = Mailbox()
+    async with mail.factory() as db:
+        other = Account(name="Secondary", protocol="imap_basic")
+        inactive_account = Account(name="Inactive", protocol="imap_basic")
+        db.add_all([other, inactive_account])
+        await db.commit()
+        other_id, inactive_id = other.id, inactive_account.id
+    boxes = {mail.account_id: primary, other_id: secondary, inactive_id: inactive}
+
+    async def connect(db, account):
+        return boxes[account.id]
+
+    monkeypatch.setattr(worker, "open_imap_connection", connect)
+    monkeypatch.setattr(mailbox_queries, "open_imap_connection", connect)
+    for aid in boxes:
+        await worker.sync_account(aid)
+    async with mail.factory() as db:
+        account = await db.get(Account, inactive_id)
+        account.is_active = False
+        await db.commit()
+    primary.failed_folder = "Archive"
+
+    query_id = await start(mail, all_folders=True, search="  mail  ", unread_only=True)
+    ids = []
+    subjects = set()
+    index = 0
+    while True:
+        result = await page(mail, query_id, index)
+        assert result["query_status"] == "partial"
+        assert result["folders_checked"] == result["folders_total"] == 4
+        assert len(result["errors"]) == 1
+        ids.extend(item["id"] for item in result["items"])
+        subjects.update(item["subject"] for item in result["items"])
+        if result["next_cursor"] is None:
+            break
+        index = int(result["next_cursor"])
+    assert len(ids) == len(set(ids)) == 144
+    assert subjects == {f"Mail {uid}" for uid in range(1, 145)}
+    assert index == 2
+
+    response = await mail.client.get(
+        "/api/messages",
+        params={"all_folders": True, "search": "mail", "unread_only": True, "limit": 200},
+    )
+    assert {item["id"] for item in response.json()["items"]} == set(ids)
+
+    inbox_id = (await folders(mail))["INBOX"]["id"]
+    response = await mail.client.get(
+        "/api/messages", params={"all_folders": True, "folder_id": inbox_id, "search": "mail"}
+    )
+    assert [item["subject"] for item in response.json()["items"]] == ["Mail 1"]

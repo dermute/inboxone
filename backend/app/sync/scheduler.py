@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -17,9 +16,9 @@ from app.db.models import Account, Folder
 from app.db.session import async_session_factory
 from app.services.account_connection import open_imap_connection
 from app.services.app_settings import get_sync_interval
+from app.services.imap_client import interrupt_socket
 from app.sync import live, requests
-from app.sync.mailbox_state import replacing
-from app.sync.worker import _account_locks
+from app.sync.mailbox_state import mailbox_lock, replacing
 
 logger = logging.getLogger(__name__)
 _tasks: dict[int, asyncio.Task] = {}
@@ -45,10 +44,7 @@ def _close(folder_id: int, expected=_ANY_CLIENT) -> None:
     client = _clients.pop(folder_id, None)
     if client is not None:
         try:
-            # Interrupt the blocking socket read before cancelling the async task.
-            client.socket().shutdown(socket.SHUT_RDWR)
-        except AttributeError:
-            client.shutdown()
+            interrupt_socket(client)
         except Exception:
             logger.debug("IDLE socket already closed", exc_info=True)
 
@@ -124,7 +120,7 @@ async def _watch(account_id: int, folder_id: int, path: str) -> None:
                     next_retry=None,
                 )
                 async with (
-                    _account_locks.setdefault(account_id, asyncio.Lock()),
+                    mailbox_lock(account_id),
                     async_session_factory() as db,
                 ):
                     if account_id in replacing:
@@ -316,7 +312,7 @@ async def _refresh_all_oauth_tokens() -> None:
     for aid in ids:
         try:
             async with (
-                _account_locks.setdefault(aid, asyncio.Lock()),
+                mailbox_lock(aid),
                 async_session_factory() as db,
             ):
                 if aid in replacing:

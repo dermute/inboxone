@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM node:24-alpine AS frontend-builder
+FROM node:alpine AS frontend-builder
 WORKDIR /frontend
-COPY frontend/package.json frontend/package-lock.json ./
-RUN npm ci --include=optional --libc=musl
+COPY frontend/package.json frontend/.npmrc ./
+RUN npm install --include=optional --libc=musl
 COPY frontend/ ./
 RUN npm run build
 

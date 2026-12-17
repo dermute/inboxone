@@ -10,7 +10,7 @@ from test_folder_sync import mail as mailbox_fixture
 
 from app.api import routes_sync
 from app.core import activity
-from app.sync import live, requests, worker
+from app.sync import live, mailbox_state, requests, worker
 
 mail = mailbox_fixture
 
@@ -106,7 +106,7 @@ async def test_cancel_running_cleans_child_and_parent(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_work_waiting_for_account_lock_stays_visible(mail):
-    lock = worker._account_locks.setdefault(mail.account_id, asyncio.Lock())
+    lock = mailbox_state.mailbox_lock(mail.account_id)
     await lock.acquire()
     task = requests.request_sync(mail.account_id)
     await asyncio.sleep(0.01)
@@ -147,7 +147,7 @@ async def test_activity_snapshot_recovers_after_overflow(monkeypatch):
 @pytest.mark.asyncio
 async def test_work_waiting_for_global_concurrency_stays_visible(mail, monkeypatch):
     semaphore = asyncio.Semaphore(0)
-    monkeypatch.setattr(worker, "_sync_semaphore", semaphore)
+    monkeypatch.setattr(worker, "sync_slot", semaphore)
     task = requests.request_sync(mail.account_id)
     await asyncio.sleep(0.01)
     assert not task.done() and activity.snapshot()[0]["state"] == "queued"

@@ -1,5 +1,3 @@
-import asyncio
-
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 
@@ -12,8 +10,7 @@ from app.schemas.oauth import (
     MicrosoftOAuthStartResponse,
 )
 from app.services import oauth_microsoft
-from app.sync import worker
-from app.sync.mailbox_state import configuration_locks
+from app.sync.mailbox_state import configuration_lock, mailbox_lock
 
 router = APIRouter(
     prefix="/api/accounts/oauth/microsoft", tags=["oauth"], dependencies=[Depends(require_session)]
@@ -72,8 +69,8 @@ async def poll(flow_id: str, db: DBSession) -> MicrosoftOAuthPollResponse:
     if meta["mode"] == "reconnect":
         account_id = meta["account_id"]
         async with (
-            configuration_locks.setdefault(account_id, asyncio.Lock()),
-            worker._account_locks.setdefault(account_id, asyncio.Lock()),
+            configuration_lock(account_id),
+            mailbox_lock(account_id),
         ):
             account = await db.get(Account, account_id)
             if account is None or account.protocol != Protocol.OAUTH_MICROSOFT.value:

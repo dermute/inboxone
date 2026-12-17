@@ -1,5 +1,3 @@
-import asyncio
-
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,9 +16,9 @@ from app.schemas.account import (
     TestConnectionResult,
 )
 from app.services import smtp_client
-from app.services.account_connection import open_imap_connection
-from app.sync import live, worker
-from app.sync.mailbox_state import configuration_locks, replacing
+from app.services.account_connection import open_imap_connection, run_imap_call
+from app.sync import live
+from app.sync.mailbox_state import configuration_lock, mailbox_lock, replacing
 
 router = APIRouter(
     prefix="/api/accounts", tags=["accounts"], dependencies=[Depends(require_session)]
@@ -41,12 +39,6 @@ def _sync_scheduler_upsert(account_id: int) -> None:
     from app.sync.scheduler import schedule_account_sync
 
     schedule_account_sync(account_id)
-
-
-def _sync_scheduler_remove(account_id: int) -> None:
-    from app.sync.scheduler import unschedule_account_sync
-
-    unschedule_account_sync(account_id)
 
 
 _ACCOUNT_LIST_COLUMNS = (
@@ -156,7 +148,7 @@ async def update_account(account_id: int, payload: AccountUpdateBasic, db: DBSes
     from app.sync.scheduler import stop_mailbox_work
 
     updates = payload.model_dump(exclude_unset=True, exclude={"replace_mailbox_revision"})
-    async with configuration_locks.setdefault(account_id, asyncio.Lock()):
+    async with configuration_lock(account_id):
         account = await _get_account_or_404(db, account_id)
         replacement = _mailbox_identity(account, updates) != _mailbox_identity(account, {})
         confirmed_revision = payload.replace_mailbox_revision
@@ -176,7 +168,7 @@ async def update_account(account_id: int, payload: AccountUpdateBasic, db: DBSes
             await db.commit()
             if replacement:
                 await stop_mailbox_work(account_id)
-            async with worker._account_locks.setdefault(account_id, asyncio.Lock()):
+            async with mailbox_lock(account_id):
                 account = await _get_account_or_404(db, account_id)
                 for key, value in updates.items():
                     if key == "imap_password":
@@ -214,16 +206,19 @@ async def update_account(account_id: int, payload: AccountUpdateBasic, db: DBSes
 
 @router.delete("/{account_id}")
 async def delete_account(account_id: int, db: DBSession) -> dict:
-    async with configuration_locks.setdefault(account_id, asyncio.Lock()):
-        # Deliberately a raw delete-by-id rather than loading the account first: it must
-        # be possible to remove an account even if its stored credentials can no longer
-        # be decrypted. Folders/messages are cleaned up by the DB's ON DELETE CASCADE
-        # (SQLite foreign key enforcement is turned on in db/session.py).
-        result = await db.execute(delete(Account).where(Account.id == account_id))
-        await db.commit()
-        if result.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Account not found")
-        _sync_scheduler_remove(account_id)
+    from app.sync.scheduler import stop_mailbox_work
+
+    async with configuration_lock(account_id):
+        try:
+            await stop_mailbox_work(account_id)
+            async with mailbox_lock(account_id):
+                # Deletion must work even when stored credentials cannot be decrypted.
+                result = await db.execute(delete(Account).where(Account.id == account_id))
+                await db.commit()
+                if result.rowcount == 0:
+                    raise HTTPException(status_code=404, detail="Account not found")
+        finally:
+            replacing.discard(account_id)
         return {"ok": True}
 
 
@@ -231,14 +226,14 @@ async def delete_account(account_id: int, db: DBSession) -> dict:
 async def test_connection(account_id: int, db: DBSession) -> TestConnectionResult:
     if account_id in replacing:
         raise HTTPException(409, "Mailbox replacement is in progress.")
-    async with worker._account_locks.setdefault(account_id, asyncio.Lock()):
+    async with mailbox_lock(account_id):
         account = await _get_account_or_404(db, account_id)
 
         with activity.track(f"Testing {account.name}…", kind="test", account_id=account.id):
             imap_ok, imap_error = True, None
             try:
                 client = await open_imap_connection(db, account)
-                client.logout()
+                await run_imap_call(client, client.logout)
             except Exception as exc:  # noqa: BLE001 - surfaced to the caller, not swallowed silently
                 imap_ok, imap_error = False, str(exc)
 
@@ -273,7 +268,7 @@ async def list_account_folders(account_id: int, db: DBSession) -> list[Folder]:
 async def update_account_folders(
     account_id: int, payload: FolderListUpdate, db: DBSession
 ) -> list[Folder]:
-    async with configuration_locks.setdefault(account_id, asyncio.Lock()):
+    async with configuration_lock(account_id):
         account = await _get_account_or_404(db, account_id)
         existing = {f.imap_path: f for f in account.folders}
         if any(selection.imap_path not in existing for selection in payload.folders):

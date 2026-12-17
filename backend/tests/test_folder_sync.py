@@ -16,8 +16,8 @@ from app.api import routes_accounts, routes_mailbox_queries, routes_messages, ro
 from app.core.security import require_session
 from app.db.models import Account, Folder, Message
 from app.db.session import Base, get_db
-from app.services import imap_client, mailbox_queries
-from app.sync import worker
+from app.services import imap_client, mailbox_messages, mailbox_queries
+from app.sync import mailbox_state, worker
 
 
 class Mailbox:
@@ -63,39 +63,41 @@ class Mailbox:
     def search(self, criteria, charset=None):
         self.searches.append((self.selected, criteria))
 
-        def matches(uid, tokens):
+        messages = self.folders[self.selected]
+
+        def compile_criteria(tokens):
             def term(index):
                 token = tokens[index]
                 if isinstance(token, list):
-                    return matches(uid, token), index + 1
-                if token in ("ALL", "UNSEEN"):
-                    return token == "ALL" or b"\\Seen" not in self.folders[self.selected][
-                        uid
-                    ], index + 1
+                    return compile_criteria(token), index + 1
+                if token == "ALL":
+                    return lambda uid: True, index + 1
+                if token == "UNSEEN":
+                    return lambda uid: b"\\Seen" not in messages[uid], index + 1
                 if token == "OR":
                     left, index = term(index + 1)
                     right, index = term(index)
-                    return left or right, index
+                    return lambda uid: left(uid) or right(uid), index
                 if token == "UID":
                     low, high = tokens[index + 1].split(":")
-                    return int(low) <= uid <= (
-                        max(self.folders[self.selected], default=0) if high == "*" else int(high)
-                    ), index + 2
-                value = {
-                    "SUBJECT": f"Mail {uid}",
-                    "FROM": "sender@example.com",
-                    "TO": "",
-                    "CC": "",
-                }[token]
-                return tokens[index + 1].lower() in value.lower(), index + 2
+                    first = int(low)
+                    last = max(messages, default=0) if high == "*" else int(high)
+                    return lambda uid: first <= uid <= last, index + 2
+                search = tokens[index + 1].lower()
+                if token == "SUBJECT":
+                    return lambda uid: search in f"mail {uid}", index + 2
+                value = {"FROM": "sender@example.com", "TO": "", "CC": ""}[token]
+                return lambda uid: search in value, index + 2
 
-            index, result = 0, True
+            terms = []
+            index = 0
             while index < len(tokens):
-                matched, index = term(index)
-                result = result and matched
-            return result
+                match, index = term(index)
+                terms.append(match)
+            return lambda uid: all(match(uid) for match in terms)
 
-        return [uid for uid in self.folders[self.selected] if matches(uid, criteria)]
+        match = compile_criteria(criteria)
+        return [uid for uid in messages if match(uid)]
 
     def fetch(self, uids, items):
         self.fetches.append((self.selected, list(uids), items))
@@ -169,12 +171,12 @@ async def mail(monkeypatch, tmp_path):
     mailbox = Mailbox()
     connect = AsyncMock(return_value=mailbox)
     monkeypatch.setattr(worker, "async_session_factory", factory)
-    monkeypatch.setattr(worker, "_account_locks", {})
-    monkeypatch.setattr(worker, "_sync_semaphore", asyncio.Semaphore(5))
+    monkeypatch.setattr(mailbox_state, "_mailbox_locks", {})
+    monkeypatch.setattr(worker, "sync_slot", asyncio.Semaphore(5))
     monkeypatch.setattr(mailbox_queries, "_foreground", asyncio.Semaphore(3))
     monkeypatch.setattr(worker, "open_imap_connection", connect)
-    monkeypatch.setattr(routes_messages, "open_imap_connection", connect)
-    monkeypatch.setattr(routes_messages, "async_session_factory", factory)
+    monkeypatch.setattr(mailbox_messages, "open_imap_connection", connect)
+    monkeypatch.setattr(mailbox_messages, "async_session_factory", factory)
     monkeypatch.setattr(mailbox_queries, "open_imap_connection", connect)
     monkeypatch.setattr(mailbox_queries, "async_session_factory", factory)
 
@@ -474,14 +476,16 @@ async def test_read_errors_are_retryable_and_do_not_mark_cached_message_read(mai
     await worker.sync_account(mail.account_id)
     summary = (await mail.client.get("/api/messages")).json()["items"][0]
     monkeypatch.setattr(
-        routes_messages, "open_imap_connection", AsyncMock(side_effect=RuntimeError("Disconnected"))
+        mailbox_messages,
+        "open_imap_connection",
+        AsyncMock(side_effect=RuntimeError("Disconnected")),
     )
     response = await mail.client.get(f"/api/messages/{summary['id']}")
     assert response.status_code == 502
     async with mail.factory() as db:
         assert (await db.get(Message, summary["id"])).is_seen is False
     monkeypatch.setattr(
-        routes_messages, "open_imap_connection", AsyncMock(return_value=mail.mailbox)
+        mailbox_messages, "open_imap_connection", AsyncMock(return_value=mail.mailbox)
     )
     response = await mail.client.get(f"/api/messages/{summary['id']}")
     assert response.status_code == 200
@@ -568,9 +572,11 @@ async def test_batch_groups_uid_operations_and_reports_per_message_failures(mail
     trash = ids["Trash", 1]
     del mail.mailbox.folders["INBOX"][6]
     connect = AsyncMock(return_value=mail.mailbox)
-    monkeypatch.setattr(routes_messages, "open_imap_connection", connect)
+    monkeypatch.setattr(mailbox_messages, "open_imap_connection", connect)
     reconciliations = []
-    monkeypatch.setattr(routes_messages, "request_sync", lambda *args: reconciliations.append(args))
+    monkeypatch.setattr(
+        mailbox_messages, "request_sync", lambda *args: reconciliations.append(args)
+    )
     published = []
     monkeypatch.setattr(worker.live, "publish", lambda kind, **data: published.append((kind, data)))
     response = await mail.client.post(
@@ -641,11 +647,11 @@ async def test_batch_reconciles_both_folders_after_indeterminate_move(mail, monk
         raise OSError("Connection lost")
 
     def request_sync(account_id, folder_ids, discover):
-        assert not worker._account_locks[account_id].locked()
+        assert not mailbox_state.mailbox_lock(account_id).locked()
         scheduled.append((account_id, folder_ids, discover))
 
     monkeypatch.setattr(mail.mailbox, "move", disconnect_after_move)
-    monkeypatch.setattr(routes_messages, "request_sync", request_sync)
+    monkeypatch.setattr(mailbox_messages, "request_sync", request_sync)
     response = await mail.client.post(
         "/api/messages/batch",
         json={"account_id": mail.account_id, "actions": [{"id": source["id"], "delete": True}]},
@@ -697,9 +703,11 @@ async def test_delete_is_uid_scoped_and_checks_identity(
         monkeypatch.setattr(
             box, "has_capability", lambda cap: scenario != "legacy" and cap == "UIDPLUS"
         )
-    monkeypatch.setattr(routes_messages, "open_imap_connection", AsyncMock(return_value=box))
+    monkeypatch.setattr(mailbox_messages, "open_imap_connection", AsyncMock(return_value=box))
     reconciliations = []
-    monkeypatch.setattr(routes_messages, "request_sync", lambda *args: reconciliations.append(args))
+    monkeypatch.setattr(
+        mailbox_messages, "request_sync", lambda *args: reconciliations.append(args)
+    )
 
     commands = []
 
@@ -768,12 +776,49 @@ async def test_mark_all_reads_accounts_concurrently_with_isolated_failure(mail, 
         if len(connections) == 2:
             ready.set()
         await asyncio.wait_for(ready.wait(), timeout=2)
-        assert worker._account_locks[account.id].locked()
+        assert mailbox_state.mailbox_lock(account.id).locked()
         if account.id == secondary:
             raise OSError("Unavailable")
         return mail.mailbox
 
-    monkeypatch.setattr(routes_messages, "open_imap_connection", open_connection)
+    monkeypatch.setattr(mailbox_messages, "open_imap_connection", open_connection)
     response = await mail.client.post("/api/messages/mark-all-read")
     assert response.json() == {"updated": 1, "failed_folders": [failed_folder]}
     assert connections[mail.account_id] is not connections[secondary]
+
+
+@pytest.mark.asyncio
+async def test_single_flags_share_batch_validation_and_update_both_flags(mail, monkeypatch):
+    await worker.sync_account(mail.account_id)
+    inbox_id = (await folders(mail))["INBOX"]["id"]
+    listing = await mail.client.get("/api/messages", params={"folder_id": inbox_id})
+    mid = listing.json()["items"][0]["id"]
+    url = f"/api/messages/{mid}/flags"
+    load_message = mailbox_messages._load_message
+
+    async def load_response(db, message_id):
+        assert mailbox_state.mailbox_lock(mail.account_id).locked()
+        return await load_message(db, message_id)
+
+    monkeypatch.setattr(mailbox_messages, "_load_message", load_response)
+    with monkeypatch.context() as paused:
+        paused.setattr(mailbox_messages, "replacing", {mail.account_id})
+        conflict = await mail.client.post(url, json={"flagged": True})
+        assert conflict.status_code == 409
+        assert b"\\Flagged" not in mail.mailbox.folders["INBOX"][1]
+
+    response = await mail.client.post(url, json={"seen": True, "flagged": True})
+    assert response.status_code == 200
+    assert response.json()["is_seen"] is True
+    assert response.json()["is_flagged"] is True
+    assert set(mail.mailbox.folders["INBOX"][1]) == {b"\\Seen", b"\\Flagged"}
+
+    reconciliations = []
+    monkeypatch.setattr(
+        mailbox_messages, "request_sync", lambda *args: reconciliations.append(args)
+    )
+    mail.mailbox.validity += 1
+    response = await mail.client.post(url, json={"flagged": False})
+    assert response.status_code == 404
+    assert b"\\Flagged" in mail.mailbox.folders["INBOX"][1]
+    assert reconciliations == [(mail.account_id, {inbox_id}, False)]

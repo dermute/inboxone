@@ -10,7 +10,7 @@ import asyncio
 import logging
 import time
 import uuid
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -22,9 +22,14 @@ from app.core import activity
 from app.db.models import Account, Folder, Message
 from app.db.session import async_session_factory
 from app.services import imap_client, imap_sync
-from app.services.account_connection import open_imap_connection
+from app.services.account_connection import (
+    close_imap_connection,
+    open_imap_connection,
+    run_imap_call,
+)
+from app.services.mailbox_scope import envelope_matches, folder_scope
 from app.sync import live, worker
-from app.sync.mailbox_state import replacing
+from app.sync.mailbox_state import mailbox_lock, replacing
 
 logger = logging.getLogger(__name__)
 PAGE_SIZE = 50
@@ -49,7 +54,9 @@ class Source:
     validity: int | None = None
     uids: list[int] = field(default_factory=list)
     position: int = 0
-    buffer: list[tuple[datetime, int]] = field(default_factory=list)
+    failed: bool = False
+    fallback_loaded: bool = False
+    buffer: deque[tuple[datetime, int]] = field(default_factory=deque)
 
 
 @dataclass
@@ -64,6 +71,7 @@ class MailboxQuery:
     more: list[bool] = field(default_factory=list)
     task: asyncio.Task | None = None
     cancelled: bool = False
+    emitted: set[int] = field(default_factory=set)
 
 
 queries: OrderedDict[str, MailboxQuery] = OrderedDict()
@@ -103,15 +111,11 @@ async def create(db, spec: QuerySpec) -> MailboxQuery:
     while len(queries) >= MAX_QUERIES:
         cancel(next(iter(queries)))
     paused = replacing.copy()
-    statement = select(Folder, Account.name).join(Account).where(Account.is_active.is_(True))
-    if spec.account_id is not None:
-        statement = statement.where(Folder.account_id == spec.account_id)
-    if not spec.all_folders:
-        statement = (
-            statement.where(Folder.id == spec.folder_id)
-            if spec.folder_id is not None
-            else statement.where(Folder.is_inbox.is_(True))
-        )
+    statement = (
+        select(Folder, Account.name)
+        .join(Account)
+        .where(*folder_scope(spec.account_id, spec.folder_id, spec.all_folders))
+    )
     sources = [
         Source(folder.account_id, folder.id, f"{name} · {folder.display_name or folder.imap_path}")
         for folder, name in (await db.execute(statement.order_by(Folder.id))).all()
@@ -131,23 +135,10 @@ def get(query_id: str) -> MailboxQuery | None:
     return query
 
 
-async def _call(client, fn, *args, **kwargs):
-    task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        try:
-            await asyncio.to_thread(client.shutdown)
-        except Exception:
-            logger.debug("Query socket already closed during cancellation", exc_info=True)
-        await asyncio.gather(task, return_exceptions=True)
-        raise
-
-
 @asynccontextmanager
 async def _connection(account_id):
     async with _foreground, async_session_factory() as db:
-        lock = worker._account_locks.setdefault(account_id, asyncio.Lock())
+        lock = mailbox_lock(account_id)
         client = None
         try:
             async with lock:
@@ -166,21 +157,20 @@ async def _connection(account_id):
             yield client, db, lock
         finally:
             if client is not None:
-                try:
-                    await _call(client, client.logout)
-                except Exception:
-                    logger.debug("Query connection already closed", exc_info=True)
+                await close_imap_connection(client)
 
 
 def _failed(query, source):
-    if not any(error["folder_id"] == source.folder_id for error in query.errors):
-        query.errors.append(
-            {
-                "folder_id": source.folder_id,
-                "name": source.name,
-                "error": "This folder could not be checked. Retry the search.",
-            }
-        )
+    if source.failed:
+        return
+    query.errors.append(
+        {
+            "folder_id": source.folder_id,
+            "name": source.name,
+            "error": "This folder could not be checked. Retry the search.",
+        }
+    )
+    source.failed = True
     source.position = len(source.uids)
     source.buffer.clear()
 
@@ -196,7 +186,7 @@ async def _scan_account(query, account_id, sources):
                             raise ValueError("Folder was removed")
                         path = folder.imap_path
                         await db.commit()
-                        selection = await _call(
+                        selection = await run_imap_call(
                             client, imap_sync.select_for_sync, client, path, None, None, []
                         )
                         source.validity = selection.info[b"UIDVALIDITY"]
@@ -211,7 +201,7 @@ async def _scan_account(query, account_id, sources):
                                 reset=True,
                                 origin_query=query.id,
                             )
-                        source.uids = await _call(
+                        source.uids = await run_imap_call(
                             client,
                             imap_sync.matching_uids,
                             client,
@@ -248,13 +238,13 @@ async def _fill_account(query, account_id, sources):
                             raise ValueError("Folder was removed")
                         path = folder.imap_path
                         await db.commit()
-                        validity = await _call(
+                        validity = await run_imap_call(
                             client, imap_client.select_folder_uidvalidity, client, path
                         )
                         if validity != source.validity:
                             raise ValueError("Folder changed during query")
                         batch = source.uids[source.position : source.position + PAGE_SIZE]
-                        headers = await _call(
+                        headers = await run_imap_call(
                             client, imap_client.fetch_headers, client, path, batch, selected=True
                         )
                         await worker.cache_headers(db, folder, headers)
@@ -267,12 +257,16 @@ async def _fill_account(query, account_id, sources):
                                 )
                             )
                         ).all()
-                        for row in rows:
-                            date = row.date_sent or datetime.min.replace(tzinfo=UTC)
-                            if date.tzinfo is None:
-                                date = date.replace(tzinfo=UTC)
-                            source.buffer.append((date.astimezone(UTC), row.id))
-                        source.buffer.sort(reverse=True)
+                        source.buffer.extend(
+                            sorted(
+                                (
+                                    _sort_key(row)
+                                    for row in rows
+                                    if not query.spec.unread_only or not row.is_seen
+                                ),
+                                reverse=True,
+                            )
+                        )
                         await db.commit()
                         source.position += len(batch)
                 except Exception:
@@ -286,12 +280,48 @@ async def _fill_account(query, account_id, sources):
             _failed(query, source)
 
 
+def _sort_key(message):
+    date = message.date_sent or datetime.min.replace(tzinfo=UTC)
+    if date.tzinfo is None:
+        date = date.replace(tzinfo=UTC)
+    return date.astimezone(UTC), message.id
+
+
+async def _fill_cached(query):
+    sources = {
+        source.folder_id: source
+        for source in query.sources
+        if source.failed and not source.fallback_loaded
+    }
+    if not sources:
+        return
+    async with async_session_factory() as db:
+        statement = (
+            select(Message)
+            .join(Folder, Message.folder_id == Folder.id)
+            .join(Account, Message.account_id == Account.id)
+            .where(Message.folder_id.in_(sources), Account.is_active.is_(True))
+        )
+        if search := query.spec.search.strip():
+            statement = statement.where(envelope_matches(search))
+        if query.spec.unread_only:
+            statement = statement.where(Message.is_seen.is_(False))
+        for message in await db.scalars(statement):
+            if message.id not in query.emitted:
+                sources[message.folder_id].buffer.append(_sort_key(message))
+    for source in sources.values():
+        source.buffer = deque(sorted(source.buffer, reverse=True))
+        source.fallback_loaded = True
+
+
 async def _fill(query):
     groups = defaultdict(list)
     for source in query.sources:
         if not source.buffer and source.position < len(source.uids):
             groups[source.account_id].append(source)
     await asyncio.gather(*(_fill_account(query, aid, sources) for aid, sources in groups.items()))
+
+    await _fill_cached(query)
 
 
 async def _page(query):
@@ -304,8 +334,9 @@ async def _page(query):
                 continue  # Every message in a fetched batch may have been expunged.
             break
         source = max(available, key=lambda item: item.buffer[0])
-        _, message_id = source.buffer.pop(0)
+        _, message_id = source.buffer.popleft()
         page.append(message_id)
+        query.emitted.add(message_id)
     query.pages.append(page)
     query.more.append(
         any(source.buffer or source.position < len(source.uids) for source in query.sources)
@@ -333,8 +364,7 @@ async def _prepare(query):
         for source in query.sources:
             _failed(query, source)
         if not query.pages:
-            query.pages.append([])
-            query.more.append(False)
+            await _page(query)
 
 
 async def _next_page(query):
@@ -353,8 +383,7 @@ async def _next_page(query):
         logger.exception("Mailbox pagination failed")
         for source in query.sources:
             _failed(query, source)
-        query.pages.append([])
-        query.more.append(False)
+        await _page(query)
 
 
 def request_page(query, page: int) -> None:
