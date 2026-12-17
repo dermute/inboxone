@@ -1,10 +1,12 @@
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
+import { endSession, sessionSignal } from "../api/session";
 import { receiveActivity, refreshActivity } from "../store/activityStore";
 import { subscribeToMailQueueRefresh } from "../store/mailQueue";
 import { useLiveSync } from "../api/liveSync";
 import { affectsMailQuery, type MailEvent } from "../api/mailEvents";
+import { mailboxReplaced } from "../api/mailboxReplacement";
 import type { Account } from "../api/types";
 
 // Mounted once in the authenticated shell, including Settings and hidden pages.
@@ -41,6 +43,21 @@ export default function LiveUpdates() {
         void cache.invalidateQueries({ queryKey: ["connections"] });
       }, 250);
     };
+    const accountRevisions = new Map(
+      cache.getQueryData<Account[]>(["accounts"])?.map((account) => [account.id, account.mailbox_revision]),
+    );
+    // Refetched accounts also catch replacements while the stream was disconnected.
+    const unsubscribeAccounts = cache.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" || event.action.type !== "success" ||
+        event.query.queryKey.length !== 1 || event.query.queryKey[0] !== "accounts") return;
+      for (const account of event.query.state.data as Account[]) {
+        const previous = accountRevisions.get(account.id);
+        accountRevisions.set(account.id, account.mailbox_revision);
+        if (previous !== undefined && account.mailbox_revision > previous) {
+          mailboxReplaced(cache, account.id, account.mailbox_revision);
+        }
+      }
+    });
     const unsubscribeQueueRefresh = subscribeToMailQueueRefresh(invalidate);
     const connectionsChanged = () => {
       if (connectionTimer !== undefined) return;
@@ -68,10 +85,16 @@ export default function LiveUpdates() {
     };
     let stream: EventSource | undefined;
     let reconnectTimer: number | undefined;
+    const closeStream = () => {
+      stream?.close();
+      window.clearTimeout(reconnectTimer);
+    };
+    sessionSignal.addEventListener("abort", closeStream, { once: true });
     const connect = () => {
       if (disposed) return;
       const connection = new EventSource("/api/sync/events");
       stream = connection;
+      connection.addEventListener("session-ended", () => endSession());
       connection.onopen = () => {
         if (disposed) return;
         useLiveSync.setState({ connected: true });
@@ -86,7 +109,9 @@ export default function LiveUpdates() {
         if (data.type === "settings" || data.type === "snapshot") {
           void cache.invalidateQueries({ queryKey: ["settings"] });
         }
-        if (data.type === "snapshot" && initialSnapshot) {
+        if (data.type === "mailbox_replaced") {
+          mailboxReplaced(cache, data.account_id, data.revision);
+        } else if (data.type === "snapshot" && initialSnapshot) {
           initialSnapshot = false;
           countsChanged();
         } else if (data.type === "snapshot" || data.type === "folder" ||
@@ -104,6 +129,9 @@ export default function LiveUpdates() {
         useLiveSync.setState({ connected: false });
         receiveActivity([]);
         if (document.visibilityState === "visible") void refreshActivity();
+        void api.get<{ authenticated: boolean }>("/api/auth/me").then(({ authenticated }) => {
+          if (!authenticated && !disposed) endSession();
+        }).catch(() => {});
         reconnectTimer = window.setTimeout(connect, 3_000);
       };
     };
@@ -127,8 +155,9 @@ export default function LiveUpdates() {
     return () => {
       disposed = true;
       unsubscribeQueueRefresh();
-      stream?.close();
-      window.clearTimeout(reconnectTimer);
+      unsubscribeAccounts();
+      sessionSignal.removeEventListener("abort", closeStream);
+      closeStream();
       window.clearTimeout(invalidationTimer);
       window.clearTimeout(connectionTimer);
       useLiveSync.setState({ connected: false });

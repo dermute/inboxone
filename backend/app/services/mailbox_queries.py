@@ -24,6 +24,7 @@ from app.db.session import async_session_factory
 from app.services import imap_client, imap_sync
 from app.services.account_connection import open_imap_connection
 from app.sync import live, worker
+from app.sync.mailbox_state import replacing
 
 logger = logging.getLogger(__name__)
 PAGE_SIZE = 50
@@ -66,7 +67,7 @@ class MailboxQuery:
 
 
 queries: OrderedDict[str, MailboxQuery] = OrderedDict()
-_retired: set[asyncio.Task] = set()
+_retired: dict[asyncio.Task, set[int]] = {}
 
 
 def cancel(query_id: str) -> None:
@@ -74,8 +75,8 @@ def cancel(query_id: str) -> None:
     if query is not None:
         query.cancelled = True
         if query.task and not query.task.done():
-            _retired.add(query.task)
-            query.task.add_done_callback(_retired.discard)
+            _retired[query.task] = {source.account_id for source in query.sources}
+            query.task.add_done_callback(_retired.pop)
             query.task.cancel()
 
 
@@ -91,12 +92,17 @@ def cancel_account(account_id: int) -> None:
             cancel(query_id)
 
 
+def retired_for_account(account_id: int) -> list[asyncio.Task]:
+    return [task for task, accounts in _retired.items() if account_id in accounts]
+
+
 async def create(db, spec: QuerySpec) -> MailboxQuery:
     for query_id, query in list(queries.items()):
         if time.monotonic() - query.created >= QUERY_TTL:
             cancel(query_id)
     while len(queries) >= MAX_QUERIES:
         cancel(next(iter(queries)))
+    paused = replacing.copy()
     statement = select(Folder, Account.name).join(Account).where(Account.is_active.is_(True))
     if spec.account_id is not None:
         statement = statement.where(Folder.account_id == spec.account_id)
@@ -109,6 +115,7 @@ async def create(db, spec: QuerySpec) -> MailboxQuery:
     sources = [
         Source(folder.account_id, folder.id, f"{name} · {folder.display_name or folder.imap_path}")
         for folder, name in (await db.execute(statement.order_by(Folder.id))).all()
+        if folder.account_id not in paused and folder.account_id not in replacing
     ]
     query = MailboxQuery(uuid.uuid4().hex, spec, sources)
     queries[query.id] = query
@@ -144,6 +151,8 @@ async def _connection(account_id):
         client = None
         try:
             async with lock:
+                if account_id in replacing:
+                    raise ValueError("Mailbox replacement is in progress")
                 account = await db.get(Account, account_id)
                 if account is None or not account.is_active:
                     raise ValueError("Account is no longer active")

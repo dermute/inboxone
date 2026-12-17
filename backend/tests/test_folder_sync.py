@@ -656,6 +656,99 @@ async def test_batch_reconciles_both_folders_after_indeterminate_move(mail, monk
     assert scheduled == [(mail.account_id, {source["folder_id"], trash}, False)]
 
 
+async def delete_via_endpoint(mail, message_id, batch):
+    if batch:
+        return await mail.client.post(
+            "/api/messages/batch",
+            json={"account_id": mail.account_id, "actions": [{"id": message_id, "delete": True}]},
+        )
+    return await mail.client.delete(f"/api/messages/{message_id}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(
+    ("scenario", "single_status", "error"),
+    [
+        ("stale", 409, "Message no longer exists on the mail server"),
+        ("changed_validity", 409, "Message no longer exists on the mail server"),
+        ("no_trash", 422, "Could not find a Trash folder on this account"),
+        ("legacy", 422, "The mail server does not support safe deletion"),
+        ("uidplus", 200, None),
+        ("expunge_failed", 502, "Could not update message on the mail server"),
+    ],
+)
+async def test_delete_is_uid_scoped_and_checks_identity(
+    mail, monkeypatch, batch, scenario, single_status, error
+):
+    box = mail.mailbox
+    box.folders["INBOX"][2] = (b"\\Deleted",)
+    if scenario != "no_trash":
+        box.folders["Trash"] = {}
+    await worker.sync_account(mail.account_id)
+    messages = (await mail.client.get("/api/messages")).json()["items"]
+    target = next(item for item in messages if item["subject"] == "Mail 1")
+
+    if scenario == "stale":
+        del box.folders["INBOX"][1]
+    if scenario == "changed_validity":
+        box.validity += 1
+    if scenario in ("legacy", "uidplus", "expunge_failed"):
+        monkeypatch.setattr(
+            box, "has_capability", lambda cap: scenario != "legacy" and cap == "UIDPLUS"
+        )
+    monkeypatch.setattr(routes_messages, "open_imap_connection", AsyncMock(return_value=box))
+    reconciliations = []
+    monkeypatch.setattr(routes_messages, "request_sync", lambda *args: reconciliations.append(args))
+
+    commands = []
+
+    def copy(uids, trash):
+        commands.append(("COPY", uids))
+        for uid in uids:
+            box.folders[trash][uid] = box.folders["INBOX"][uid]
+
+    def delete_messages(uids):
+        commands.append(("STORE", uids))
+        box.add_flags(uids, [b"\\Deleted"])
+
+    def expunge(uids=None):
+        commands.append(("EXPUNGE", uids))
+        if scenario == "expunge_failed":
+            raise OSError("Connection lost after copying")
+        for uid in list(box.folders["INBOX"] if uids is None else uids):
+            if b"\\Deleted" in box.folders["INBOX"][uid]:
+                del box.folders["INBOX"][uid]
+
+    monkeypatch.setattr(box, "copy", copy, raising=False)
+    monkeypatch.setattr(box, "delete_messages", delete_messages, raising=False)
+    monkeypatch.setattr(box, "expunge", expunge, raising=False)
+
+    response = await delete_via_endpoint(mail, target["id"], batch)
+
+    assert response.status_code == (200 if batch else single_status)
+    if batch:
+        assert response.json() == {
+            "succeeded": [] if error else [target["id"]],
+            "failed": [{"id": target["id"], "error": error}] if error else [],
+        }
+    elif error:
+        assert response.json()["detail"] == error
+    else:
+        assert response.json() == {"deleted": True}
+    assert box.folders["INBOX"][2] == (b"\\Deleted",)
+    assert box.moved == []
+    if scenario in ("uidplus", "expunge_failed"):
+        assert commands == [("COPY", [1]), ("STORE", [1]), ("EXPUNGE", [1])]
+        assert 1 in box.folders["Trash"]
+        assert (1 in box.folders["INBOX"]) == (scenario == "expunge_failed")
+    else:
+        assert commands == []
+    if scenario == "expunge_failed":
+        trash_id = (await folders(mail))["Trash"]["id"]
+        assert reconciliations == [(mail.account_id, {target["folder_id"], trash_id}, False)]
+
+
 @pytest.mark.asyncio
 async def test_mark_all_reads_accounts_concurrently_with_isolated_failure(mail, monkeypatch):
     await worker.sync_account(mail.account_id)

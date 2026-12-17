@@ -11,9 +11,10 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 async def login(
     payload: LoginRequest, request: Request, db: DBSession
 ) -> AuthStatus:
-    if not await verify_app_password(db, payload.password):
+    version = await verify_app_password(db, payload.password)
+    if version is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect password")
-    login_session(request)
+    login_session(request, version)
     return AuthStatus(authenticated=True)
 
 
@@ -24,5 +25,5 @@ def logout(request: Request) -> AuthStatus:
 
 
 @router.get("/me", response_model=AuthStatus)
-def me(request: Request) -> AuthStatus:
-    return AuthStatus(authenticated=is_authenticated(request))
+async def me(request: Request, db: DBSession) -> AuthStatus:
+    return AuthStatus(authenticated=await is_authenticated(request, db))

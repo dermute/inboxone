@@ -32,3 +32,17 @@ def test_valid_encoded_and_folded_addresses():
     assert parsed["from_addr"] == "andre@example.com"
     assert json.loads(parsed["to_addrs"]) == ["alice@example.com", "bob@example.com"]
     assert json.loads(parsed["cc_addrs"]) == []
+
+
+@pytest.mark.parametrize(("header", "expected"), [
+    ("Reply-To: Support <help@example.test>, cc@example.test", ["help@example.test", "cc@example.test"]),
+    ("Reply-To: broken", []),
+    ("Reply-To: <@>", []),
+    ("Reply-To: a@example.test\r\nReply-To: other@example.test", []),
+    ("", []),
+])
+def test_reply_to(header, expected):
+    raw = f"From: sender@example.test\r\n{header}\r\n\r\nBody".encode()
+    parsed = parse_full_message(raw)
+    assert parsed["reply_to"] == expected
+    assert parsed["from_addr"] == "sender@example.test"

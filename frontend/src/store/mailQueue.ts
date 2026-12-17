@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import { api } from "../api/client";
+import { sessionSignal } from "../api/session";
 import { affectsMailQuery, type MailEvent } from "../api/mailEvents";
 import type { Account, MessageListPage, MessageSummary } from "../api/types";
 import { toast, useToastStore } from "./toastStore";
@@ -18,7 +19,7 @@ interface MarkAllTarget {
 type MessageAction = { message: MessageIdentity } & (
   { kind: "seen"; seen: boolean } | { kind: "delete" }
 );
-type MarkAllAction = MarkAllTarget & { kind: "markAll" };
+type MarkAllAction = MarkAllTarget & { kind: "markAll"; mailboxRevision?: number };
 type Action = MessageAction | MarkAllAction;
 
 interface AccountWork {
@@ -161,7 +162,11 @@ function isDeleting(message: MessageIdentity, state: QueueState) {
 }
 
 export function enqueueMarkAll(targets: MarkAllTarget[]) {
-  for (const target of targets) enqueue(target.accountId, { ...target, kind: "markAll" });
+  const accounts = cache?.getQueryData<Account[]>(["accounts"]);
+  for (const target of targets) {
+    const mailboxRevision = accounts?.find((account) => account.id === target.accountId)?.mailbox_revision;
+    enqueue(target.accountId, { ...target, kind: "markAll", mailboxRevision });
+  }
 }
 
 function enqueue(accountId: number, action: Action, undo?: QueueState["undo"]) {
@@ -221,6 +226,7 @@ async function drain(queryClient: QueryClient, accountId: number, work: AccountW
     if (first.kind === "markAll") {
       const params = new URLSearchParams({ account_id: String(accountId) });
       if (first.folderId !== null) params.set("folder_id", String(first.folderId));
+      if (first.mailboxRevision !== undefined) params.set("mailbox_revision", String(first.mailboxRevision));
       const result = await api.post<{ failed_folders?: number[] }>(
         `/api/messages/mark-all-read?${params}`, undefined, { signal: controller.signal },
       );
@@ -405,11 +411,27 @@ function reconcile(queryClient: QueryClient, actions: Action[], affects: (key: r
   }));
 }
 
+export function cancelMailboxQueue(accountId: number) {
+  requests.get(accountId)?.abort();
+  requests.delete(accountId);
+  const state = useMailQueue.getState();
+  const work = state.accounts.get(accountId);
+  const affected = new Set(work ? [...work.running, ...work.pending].flatMap(folderIds) : []);
+  for (const [id, { message }] of state.undo) {
+    if (message.account_id === accountId) {
+      takeUndo(id);
+      affected.add(message.folder_id);
+    }
+  }
+  setWork(accountId, { running: [], pending: [] });
+  releaseCounts(affected);
+}
+
 export function useMailQueueSession(authenticated: boolean, loading: boolean) {
   const queryClient = useQueryClient();
   useEffect(() => {
     if (loading) return;
-    if (!authenticated) {
+    const clearQueue = () => {
       cache = undefined;
       for (const request of requests.values()) request.abort();
       requests.clear();
@@ -417,8 +439,12 @@ export function useMailQueueSession(authenticated: boolean, loading: boolean) {
       readVersions.clear();
       countBases.clear();
       useMailQueue.setState({ accounts: new Map() });
+    };
+    if (!authenticated) {
+      clearQueue();
       return;
     }
+    sessionSignal.addEventListener("abort", clearQueue, { once: true });
     cache = queryClient;
     scheduleDrain();
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -437,6 +463,7 @@ export function useMailQueueSession(authenticated: boolean, loading: boolean) {
     const unsubscribe = useMailQueue.subscribe(syncWarning);
     return () => {
       unsubscribe();
+      sessionSignal.removeEventListener("abort", clearQueue);
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
   }, [authenticated, loading, queryClient]);

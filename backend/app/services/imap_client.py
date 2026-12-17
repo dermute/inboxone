@@ -134,28 +134,24 @@ def append_sent_message(client: IMAPClient, path: str, raw: bytes, message_id: s
         client.append(path, raw, flags=[b"\\Seen"])
 
 
-def move_to_trash(client: IMAPClient, source_path: str, uid: int, trash_path: str) -> None:
-    # COPY + STORE \Deleted + EXPUNGE rather than the MOVE extension (RFC 6851) -
-    # not every IMAP server supports MOVE, but these three are baseline IMAP4rev1.
-    client.select_folder(source_path, readonly=False)
-    client.copy([uid], trash_path)
-    client.delete_messages([uid])
-    client.expunge()
+SAFE_DELETE_UNAVAILABLE = "The mail server does not support safe deletion"
+
+
+class ScopedDeleteUnavailable(ValueError):
+    """The server cannot remove only the requested messages."""
 
 
 def move_selected_to_trash(client: IMAPClient, uids: list[int], trash_path: str) -> None:
     if client.has_capability("MOVE"):
         client.move(uids, trash_path)
         return
-    scoped_expunge = client.has_capability("UIDPLUS")
-    if not scoped_expunge and client.search(["DELETED"]):
-        raise ValueError("This mailbox contains other messages pending expunge")
+    if not client.has_capability("UIDPLUS"):
+        # Another session could mark a message deleted even after an empty
+        # SEARCH DELETED result. Never issue an unscoped EXPUNGE.
+        raise ScopedDeleteUnavailable(SAFE_DELETE_UNAVAILABLE)
     client.copy(uids, trash_path)
     client.delete_messages(uids)
-    if scoped_expunge:
-        client.expunge(uids)
-    else:
-        client.expunge()
+    client.expunge(uids)
 
 
 def fetch_full_message(

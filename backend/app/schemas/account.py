@@ -48,6 +48,7 @@ class AccountCreateBasic(AccountBase):
 
 
 class AccountUpdateBasic(BaseModel):
+    replace_mailbox_revision: int | None = Field(default=None, ge=0)
     name: str | None = None
     color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     imap_host: str | None = None
@@ -68,6 +69,7 @@ class AccountUpdateBasic(BaseModel):
 
 class AccountOut(BaseModel):
     id: int
+    mailbox_revision: int
     name: str
     color: str
     protocol: str

@@ -33,6 +33,9 @@ class AppSettings(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     password_hash: Mapped[str] = mapped_column(String, nullable=False)
+    session_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
     sync_interval_seconds: Mapped[int] = mapped_column(
         Integer, nullable=False, default=900, server_default="900"
     )
@@ -46,6 +49,8 @@ class Account(Base):
     color: Mapped[str] = mapped_column(String, nullable=False, default="#4F46E5")
     protocol: Mapped[str] = mapped_column(String, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    mailbox_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     # IMAP (receive) - used by both protocols; Outlook uses XOAUTH2 over the same fields
     imap_host: Mapped[str | None] = mapped_column(String)
@@ -86,7 +91,10 @@ class Account(Base):
 
 class Folder(Base):
     __tablename__ = "folders"
-    __table_args__ = (UniqueConstraint("account_id", "imap_path", name="uq_folder_account_path"),)
+    __table_args__ = (
+        UniqueConstraint("account_id", "imap_path", name="uq_folder_account_path"),
+        {"sqlite_autoincrement": True},
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"))

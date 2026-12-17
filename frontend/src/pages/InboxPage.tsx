@@ -189,6 +189,7 @@ export default function InboxPage() {
         }`}
       >
         <MessageReadingPane
+          key={selectedMessageId}
           messageId={selectedMessageId}
           onDelete={handleDelete}
           onBack={() => setSelectedMessageId(null)}

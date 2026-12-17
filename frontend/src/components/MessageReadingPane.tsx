@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 
 import type { MessageDetail } from "../api/types";
 import { api } from "../api/client";
@@ -6,29 +6,23 @@ import { toast } from "../store/toastStore";
 import { useMessage } from "../api/useMessages";
 import { useUiStore } from "../store/uiStore";
 import { ArrowLeftIcon, PaperclipIcon } from "./icons";
+import ConfirmDialog from "./ConfirmDialog";
+import { escapeHtml, messageBody, readingDocument } from "./messageHtml";
 import Skeleton from "./Skeleton";
 
-function buildQuotedHtml(detail: { from_name: string | null; from_addr: string | null; date_sent: string | null; html_body: string | null; text_body: string | null }) {
+function buildQuotedHtml(detail: MessageDetail) {
   const who = detail.from_name || detail.from_addr || "them";
   const when = detail.date_sent ? new Date(detail.date_sent).toLocaleString() : "";
-  const body = detail.html_body ?? `<pre>${detail.text_body ?? ""}</pre>`;
-  return `<p>On ${when}, ${who} wrote:</p><blockquote style="border-left:2px solid #ccc;padding-left:10px;margin-left:0;color:#555;">${body}</blockquote>`;
+  const { html: body } = messageBody(detail);
+  return `<p>On ${when}, ${escapeHtml(who)} wrote:</p><blockquote style="border-left:2px solid #ccc;padding-left:10px;margin-left:0;color:#555;">${body}</blockquote>`;
 }
 
-function buildForwardedHtml(detail: {
-  subject: string | null;
-  from_name: string | null;
-  from_addr: string | null;
-  to_addrs: string[];
-  date_sent: string | null;
-  html_body: string | null;
-  text_body: string | null;
-}) {
+function buildForwardedHtml(detail: MessageDetail) {
   const from = detail.from_name
     ? `${detail.from_name} <${detail.from_addr ?? ""}>`
     : (detail.from_addr ?? "");
   const when = detail.date_sent ? new Date(detail.date_sent).toLocaleString() : "";
-  const body = detail.html_body ?? `<pre>${escapeHtml(detail.text_body ?? "")}</pre>`;
+  const { html: body } = messageBody(detail);
   return `<p><br></p><p>---------- Forwarded message ---------</p><p><strong>From:</strong> ${escapeHtml(from)}<br><strong>Date:</strong> ${escapeHtml(when)}<br><strong>Subject:</strong> ${escapeHtml(detail.subject ?? "")}<br><strong>To:</strong> ${escapeHtml(detail.to_addrs.join(", "))}</p>${body}`;
 }
 
@@ -46,14 +40,9 @@ export default function MessageReadingPane({
   const openReply = useUiStore((s) => s.openReply);
   const openForward = useUiStore((s) => s.openForward);
 
-  const srcDoc = useMemo(() => {
-    if (!detail) return "";
-    const body = detail.html_body ?? `<pre style="white-space:pre-wrap;font-family:inherit;">${escapeHtml(detail.text_body ?? "")}</pre>`;
-    // Iframe canvases are transparent by default, so without an explicit
-    // background a mail that doesn't set its own renders black default text
-    // over the dark glass panel. Mail is designed against white - force it.
-    return `<html><head><meta name="color-scheme" content="light"><base target="_blank"></head><body style="margin:0;padding:12px;background:#fff;color:#111;font-family:system-ui,sans-serif;font-size:14px;">${body}</body></html>`;
-  }, [detail]);
+  const [images, setImages] = useState(false);
+  const [confirmForward, setConfirmForward] = useState(false);
+  const body = useMemo(() => detail && messageBody(detail, images), [detail, images]);
 
   if (messageId === null) {
     return (
@@ -73,7 +62,7 @@ export default function MessageReadingPane({
     );
   }
 
-  if (isLoading || !detail) {
+  if (isLoading || !detail || !body) {
     return (
       <div aria-label="Loading message" role="status" className="flex h-full flex-col">
         <div className="glass-divider space-y-2.5 border-b px-6 py-4">
@@ -91,8 +80,27 @@ export default function MessageReadingPane({
     );
   }
 
+  const forward = () =>
+    openForward({
+      sourceMessageId: detail.id,
+      defaultAccountId: detail.account_id,
+      defaultTo: [],
+      defaultSubject: /^Fwd:/i.test(detail.subject ?? "")
+        ? (detail.subject ?? "")
+        : `Fwd: ${detail.subject ?? ""}`,
+      quotedHtml: buildForwardedHtml(detail),
+    });
+
   return (
     <div className="flex h-full flex-col">
+      <ConfirmDialog
+        open={confirmForward}
+        onOpenChange={setConfirmForward}
+        title="Forward without attachments?"
+        description="The original attachments will be omitted from this forward."
+        confirmLabel="Forward without attachments"
+        onConfirm={forward}
+      />
       <div className="glass-divider flex items-start gap-2 border-b px-4 py-4 lg:px-6">
         <button
           onClick={onBack}
@@ -123,8 +131,13 @@ export default function MessageReadingPane({
         </div>
       </div>
 
+      {body.hasImages && !images && (
+        <button className="glass-button self-start mx-4 my-2" onClick={() => setImages(true)}>
+          Load external images
+        </button>
+      )}
       <div className="flex-1 overflow-hidden">
-        <iframe title="message-body" sandbox="" srcDoc={srcDoc} className="h-full w-full" />
+        <iframe title="message-body" sandbox="allow-popups allow-popups-to-escape-sandbox" srcDoc={readingDocument(body.html, images)} className="h-full w-full" />
       </div>
 
       {detail.attachments.length > 0 && (
@@ -163,7 +176,7 @@ export default function MessageReadingPane({
               openReply({
                 sourceMessageId: detail.id,
                 defaultAccountId: detail.account_id,
-                defaultTo: detail.from_addr ? [detail.from_addr] : [],
+                defaultTo: detail.reply_to?.length ? detail.reply_to : detail.from_addr ? [detail.from_addr] : [],
                 defaultSubject: detail.subject?.startsWith("Re:")
                   ? detail.subject
                   : `Re: ${detail.subject ?? ""}`,
@@ -175,17 +188,7 @@ export default function MessageReadingPane({
             Reply
           </button>
           <button
-            onClick={() =>
-              openForward({
-                sourceMessageId: detail.id,
-                defaultAccountId: detail.account_id,
-                defaultTo: [],
-                defaultSubject: /^Fwd:/i.test(detail.subject ?? "")
-                  ? (detail.subject ?? "")
-                  : `Fwd: ${detail.subject ?? ""}`,
-                quotedHtml: buildForwardedHtml(detail),
-              })
-            }
+            onClick={() => detail.attachments.length ? setConfirmForward(true) : forward()}
             className="glass-button"
           >
             Forward
@@ -197,11 +200,4 @@ export default function MessageReadingPane({
       </div>
     </div>
   );
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
 }

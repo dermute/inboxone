@@ -6,11 +6,12 @@ import time
 
 from app.core import activity
 from app.sync import live
+from app.sync.mailbox_state import replacing
 from app.sync.worker import priority_folders, sync_account
 
 running: dict[int, asyncio.Task] = {}
 pending: dict[int, tuple[set[int] | None, bool]] = {}
-retired: set[asyncio.Task] = set()
+retired: dict[asyncio.Task, int] = {}
 pending_activity: dict[int, str] = {}
 pending_since: dict[int, float] = {}
 
@@ -21,7 +22,9 @@ def request_sync(
     discover: bool = True,
     *,
     priority: bool = False,
-) -> asyncio.Task:
+) -> asyncio.Task | None:
+    if account_id in replacing:
+        return None
     if priority and folder_ids:
         priority_folders.setdefault(account_id, set()).update(folder_ids)
     if account_id in pending:
@@ -85,6 +88,6 @@ def cancel_account(account_id: int) -> None:
     if activity_id := pending_activity.pop(account_id, None):
         activity.finish(activity_id)
     if task := running.pop(account_id, None):
-        retired.add(task)
-        task.add_done_callback(retired.discard)
+        retired[task] = account_id
+        task.add_done_callback(retired.pop)
         task.cancel()

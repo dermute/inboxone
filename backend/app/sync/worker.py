@@ -17,6 +17,7 @@ from app.services import imap_client, imap_sync
 from app.services.account_connection import open_imap_connection
 from app.services.mail_parser import parse_header_block
 from app.sync import live
+from app.sync.mailbox_state import replacing
 
 logger = logging.getLogger(__name__)
 _sync_semaphore = asyncio.Semaphore(get_settings().max_concurrent_syncs)
@@ -309,6 +310,7 @@ async def sync_account(
     lock = _account_locks.setdefault(account_id, asyncio.Lock())
     async with async_session_factory() as db:
         errors, client, account, cancelled = [], None, None, False
+        revision = None
         try:
             account = await db.scalar(
                 select(Account)
@@ -317,6 +319,7 @@ async def sync_account(
             )
             if account is None:
                 return
+            revision = account.mailbox_revision
             await db.commit()
             with activity.track(
                 f"Syncing {account.name}…",
@@ -326,6 +329,12 @@ async def sync_account(
                 state="queued",
             ):
                 async with lock, _sync_semaphore:
+                    current_revision = await db.scalar(
+                        select(Account.mailbox_revision).where(Account.id == account_id)
+                    )
+                    if account_id in replacing or current_revision != revision:
+                        return
+                    await db.commit()
                     with activity.track(
                         "Connecting to mail server…", kind="sync", account_id=account_id
                     ):
@@ -381,9 +390,7 @@ async def sync_account(
                     # Populate unopened-folder counters after visible mail is ready.
                     # Baseline STATUS calls yield account ownership between folders.
                     targets = list(
-                        (
-                            await db.scalars(select(Folder).where(Folder.account_id == account_id))
-                        ).all()
+                        (await db.scalars(select(Folder).where(Folder.id.in_(discovered)))).all()
                     )
                     await db.commit()
                     if imap_sync.supports(client, "LIST-STATUS"):
@@ -429,11 +436,12 @@ async def sync_account(
                     await asyncio.to_thread(client.logout)
                 except Exception:
                     logger.debug("Logout failed for account %s", account_id, exc_info=True)
-            if not cancelled and (account is not None or errors):
+            if not cancelled and account_id not in replacing and (account is not None or errors):
+                status = update(Account).where(Account.id == account_id)
+                if revision is not None:
+                    status = status.where(Account.mailbox_revision == revision)
                 await db.execute(
-                    update(Account)
-                    .where(Account.id == account_id)
-                    .values(
+                    status.values(
                         last_sync_status="error" if errors else "ok",
                         last_sync_error="; ".join(errors) if errors else None,
                         last_sync_at=datetime.now(UTC),

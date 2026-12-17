@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import UTC, datetime
+from time import monotonic
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -8,9 +9,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.core import activity
-from app.core.security import require_session
+from app.core.security import is_authenticated, require_session
 from app.db.models import Account, Folder
-from app.db.session import DBSession
+from app.db.session import DBSession, async_session_factory
 from app.sync import live
 from app.sync.requests import request_sync
 
@@ -39,31 +40,35 @@ async def connections() -> dict:
 
 
 @router.get("/events")
-async def events(request: Request):
+async def events(request: Request, db: DBSession):
+    # The router guard and this handler share a request-scoped session. Release
+    # its connection before streaming and use fresh, short checks below.
+    await db.close()
     async def stream():
         queue: asyncio.Queue = asyncio.Queue(maxsize=64)
         live.subscribers.add(queue)
         try:
-            yield (
-                "data: "
-                + json.dumps(
-                    {
-                        "type": "snapshot",
-                        "status": await live.snapshot(),
-                        "items": activity.snapshot(),
-                    }
-                )
-                + "\n\n"
-            )
+            event = {"type": "snapshot"}
+            last_emit = monotonic()
             while not await request.is_disconnected():
-                try:
-                    event = await asyncio.wait_for(queue.get(), 15)
-                    if event["type"] == "snapshot":
-                        event["status"] = await live.snapshot()
-                        event["items"] = activity.snapshot()
+                if event is not None and event["type"] == "snapshot":
+                    event["status"] = await live.snapshot()
+                    event["items"] = activity.snapshot()
+                async with async_session_factory() as session:
+                    valid = await is_authenticated(request, session)
+                if not valid:
+                    yield "event: session-ended\ndata: {}\n\n"
+                    return
+                if event is not None:
                     yield "data: " + json.dumps(event) + "\n\n"
-                except TimeoutError:
+                    last_emit = monotonic()
+                elif monotonic() - last_emit >= 15:
                     yield ": heartbeat\n\n"
+                    last_emit = monotonic()
+                try:
+                    event = await asyncio.wait_for(queue.get(), 2)
+                except TimeoutError:
+                    event = None
         finally:
             live.subscribers.discard(queue)
 

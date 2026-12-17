@@ -1,3 +1,4 @@
+import { endSession, sessionSignal } from "./session";
 import { beginWork, refreshActivity, type WorkDescription } from "../store/activityStore";
 
 export class ApiError extends Error {
@@ -62,12 +63,16 @@ async function request<T>(path: string, init?: RequestInit, options?: RequestOpt
 }
 
 async function performRequest<T>(path: string, init?: RequestInit, binary = false): Promise<T> {
+  const signal = init?.signal ? AbortSignal.any([init.signal, sessionSignal]) : sessionSignal;
   const res = await fetch(path, {
     credentials: "include",
+    cache: "no-store",
     headers: { "Content-Type": "application/json" },
     ...init,
+    signal,
   });
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/api/auth/")) endSession();
     let detail = res.statusText;
     try {
       const body = await res.json();

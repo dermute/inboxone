@@ -18,13 +18,14 @@ from app.db.session import async_session_factory
 from app.services.account_connection import open_imap_connection
 from app.services.app_settings import get_sync_interval
 from app.sync import live, requests
+from app.sync.mailbox_state import replacing
 from app.sync.worker import _account_locks
 
 logger = logging.getLogger(__name__)
 _tasks: dict[int, asyncio.Task] = {}
 _clients: dict[int, object] = {}
 _accounts: dict[int, int] = {}
-_background: set[asyncio.Task] = set()
+_background: dict[asyncio.Task, int] = {}
 _loop_task: asyncio.Task | None = None
 _last_full: dict[int, float] = {}
 _last_inbox: dict[int, float] = {}
@@ -56,8 +57,8 @@ def _stop_folder(folder_id: int) -> None:
     _close(folder_id)
     if task := _tasks.pop(folder_id, None):
         task.cancel()
-        _background.add(task)
-        task.add_done_callback(_background.discard)
+        _background[task] = _accounts[folder_id]
+        task.add_done_callback(_background.pop)
     _accounts.pop(folder_id, None)
     live.watchers.pop(folder_id, None)
 
@@ -85,6 +86,22 @@ def unschedule_account_sync(account_id: int) -> None:
     _wake.set()
 
 
+async def stop_mailbox_work(account_id: int) -> None:
+    from app.services.mailbox_queries import retired_for_account
+
+    replacing.add(account_id)
+    unschedule_account_sync(account_id)
+    tasks = [
+        task
+        for group in (_background, requests.retired)
+        for task, aid in group.items()
+        if aid == account_id
+    ]
+    await asyncio.shield(
+        asyncio.gather(*tasks, *retired_for_account(account_id), return_exceptions=True)
+    )
+
+
 async def _watch(account_id: int, folder_id: int, path: str) -> None:
     # Each persistent socket gets a dedicated executor: IDLE never occupies the
     # default executor used by message reads, sends, and reconciliation.
@@ -110,8 +127,16 @@ async def _watch(account_id: int, folder_id: int, path: str) -> None:
                     _account_locks.setdefault(account_id, asyncio.Lock()),
                     async_session_factory() as db,
                 ):
+                    if account_id in replacing:
+                        return
                     account = await db.scalar(
-                        select(Account).where(Account.id == account_id, Account.is_active.is_(True))
+                        select(Account)
+                        .join(Folder)
+                        .where(
+                            Account.id == account_id,
+                            Account.is_active.is_(True),
+                            Folder.id == folder_id,
+                        )
                     )
                     if account is None:
                         return
@@ -198,8 +223,7 @@ async def _watch(account_id: int, folder_id: int, path: str) -> None:
 
 
 async def _tick() -> None:
-    if requests.retired:
-        await asyncio.gather(*requests.retired, return_exceptions=True)
+    paused = replacing.copy()
     async with async_session_factory() as db:
         interval = await get_sync_interval(db)
         active = set(
@@ -216,6 +240,8 @@ async def _tick() -> None:
                 ).where(Folder.account_id.in_(active))
             )
         ).all()
+    active -= paused | replacing
+    folders = [folder for folder in folders if folder.account_id in active]
     folder_ids = {f.id for f in folders}
     for folder_id in set(live.watchers) - folder_ids:
         live.watchers.pop(folder_id, None)
@@ -238,6 +264,8 @@ async def _tick() -> None:
             )
     current = time.monotonic()
     for account_id in active:
+        if account_id in requests.retired.values():
+            continue
         if account_id not in _last_full:
             scope = {f.id for f in folders if f.account_id == account_id and f.is_inbox}
             requests.request_sync(account_id, scope, True)
@@ -291,6 +319,8 @@ async def _refresh_all_oauth_tokens() -> None:
                 _account_locks.setdefault(aid, asyncio.Lock()),
                 async_session_factory() as db,
             ):
+                if aid in replacing:
+                    continue
                 account = await db.scalar(
                     select(Account).where(Account.id == aid, Account.is_active.is_(True))
                 )

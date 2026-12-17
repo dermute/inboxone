@@ -10,6 +10,7 @@ export interface Folder {
 
 export interface Account {
   id: number;
+  mailbox_revision: number;
   name: string;
   color: string;
   protocol: "imap_basic" | "oauth_microsoft";
@@ -91,6 +92,7 @@ export interface AttachmentMeta {
 }
 
 export interface MessageDetail {
+  reply_to: string[];
   id: number;
   account_id: number;
   account_name: string;

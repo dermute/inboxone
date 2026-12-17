@@ -34,8 +34,8 @@ def test_upgrade_preserves_messages_and_backfills_all_existing_folders(tmp_path,
     command.upgrade(alembic, "head")
     with sqlite3.connect(database) as db:
         assert db.execute(
-            "SELECT password_hash, sync_interval_seconds FROM app_settings"
-        ).fetchall() == [("existing-hash", 900)]
+            "SELECT password_hash, sync_interval_seconds, session_version FROM app_settings"
+        ).fetchall() == [("existing-hash", 900, 1)]
         assert db.execute(
             "SELECT id, is_inbox, history_complete, last_seen_uid, last_uidvalidity "
             "FROM folders ORDER BY id"
@@ -85,3 +85,10 @@ def test_incremental_upgrade_preserves_baseline_ids_and_prevents_id_reuse(tmp_pa
         db.execute("""INSERT INTO messages (account_id, folder_id, uid, uidvalidity)
                    VALUES (1, 1, 1, 100)""")
         assert db.execute("SELECT id FROM messages").fetchone()[0] > 700
+        assert db.execute("SELECT mailbox_revision FROM accounts").fetchone() == (0,)
+        db.commit()
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("DELETE FROM folders WHERE id = 1")
+        assert db.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
+        db.execute("INSERT INTO folders (account_id, imap_path) VALUES (1, 'INBOX')")
+        assert db.execute("SELECT id FROM folders").fetchone()[0] > 1

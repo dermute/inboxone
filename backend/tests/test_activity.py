@@ -126,7 +126,8 @@ async def test_activity_snapshot_recovers_after_overflow(monkeypatch):
         async def is_disconnected(self):
             return False
 
-    response = await routes_sync.events(Request())
+    monkeypatch.setattr(routes_sync, "is_authenticated", AsyncMock(return_value=True))
+    response = await routes_sync.events(Request(), AsyncMock())
     stream = response.body_iterator
     first = json.loads((await anext(stream)).removeprefix("data: ").strip())
     assert first["items"] == []

@@ -1,8 +1,9 @@
 import { useMemo } from "react";
-import { projectAccounts, useMailQueue } from "../store/mailQueue";
+import { cancelMailboxQueue, projectAccounts, useMailQueue } from "../store/mailQueue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { api } from "./client";
+import { mailboxReplaced } from "./mailboxReplacement";
 import type { Account, AccountCreateBasic, Folder, TestConnectionResult } from "./types";
 
 export function useAccounts() {
@@ -29,9 +30,20 @@ export function useCreateAccount() {
 export function useUpdateAccount() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, payload }: { id: number; payload: Partial<AccountCreateBasic> & { is_active?: boolean } }) =>
-      api.put<Account>(`/api/accounts/${id}`, payload),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["accounts"] }),
+    mutationFn: ({ id, payload }: {
+      id: number;
+      payload: Partial<AccountCreateBasic> & { is_active?: boolean; replace_mailbox_revision?: number };
+    }) => api.put<Account>(`/api/accounts/${id}`, payload),
+    onMutate: ({ id, payload }) => {
+      if (payload.replace_mailbox_revision !== undefined) cancelMailboxQueue(id);
+    },
+    onSuccess: (account, { payload }) => {
+      if (payload.replace_mailbox_revision !== undefined &&
+        account.mailbox_revision !== payload.replace_mailbox_revision) {
+        mailboxReplaced(queryClient, account.id, account.mailbox_revision);
+      }
+      return queryClient.invalidateQueries({ queryKey: ["accounts"] });
+    },
   });
 }
 

@@ -3,7 +3,10 @@ import { useEffect, useState } from "react";
 
 import { useCreateAccount, useUpdateAccount } from "../api/useAccounts";
 import type { Account, AccountCreateBasic } from "../api/types";
+import ConfirmDialog from "./ConfirmDialog";
 import OAuthMicrosoftLinkFlow from "./OAuthMicrosoftLinkFlow";
+
+type AccountEdit = Partial<AccountCreateBasic> & { is_active?: boolean; replace_mailbox_revision?: number };
 
 const emptyForm = {
   name: "",
@@ -36,6 +39,7 @@ export default function AccountEditorModal({
   const createAccount = useCreateAccount();
   const updateAccount = useUpdateAccount();
   const [createdId, setCreatedId] = useState<number | null>(null);
+  const [replacement, setReplacement] = useState<{ id: number; payload: AccountEdit } | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -60,7 +64,8 @@ export default function AccountEditorModal({
     }
     setTab("basic");
     setCreatedId(null);
-  }, [open, account]);
+    setReplacement(null);
+  }, [open, account?.id]);
 
   function update<K extends keyof typeof emptyForm>(key: K, value: (typeof emptyForm)[K]) {
     setForm((f) => ({ ...f, [key]: value }));
@@ -84,9 +89,18 @@ export default function AccountEditorModal({
     setCreatedId(created.id);
   }
 
-  async function handleUpdateBasic() {
+  async function saveEdit(id: number, payload: AccountEdit) {
+    try {
+      await updateAccount.mutateAsync({ id, payload });
+      onOpenChange(false);
+    } catch {
+      // The mutation error is displayed in the editor.
+    }
+  }
+
+  function handleUpdateBasic() {
     if (!account) return;
-    const payload: Partial<AccountCreateBasic> & { is_active?: boolean } = {
+    const payload: AccountEdit = {
       name: form.name,
       color: form.color,
       imap_host: form.imap_host,
@@ -101,19 +115,19 @@ export default function AccountEditorModal({
     };
     if (form.imap_password) payload.imap_password = form.imap_password;
     if (form.smtp_password) payload.smtp_password = form.smtp_password;
-    await updateAccount.mutateAsync({ id: account.id, payload });
-    onOpenChange(false);
+    if (form.imap_username !== account.imap_username || form.imap_host !== account.imap_host) {
+      setReplacement({
+        id: account.id,
+        payload: { ...payload, replace_mailbox_revision: account.mailbox_revision },
+      });
+      return;
+    }
+    void saveEdit(account.id, payload);
   }
 
-  async function handleUpdateOAuthMeta() {
+  function handleUpdateOAuthMeta() {
     if (!account) return;
-    const payload: Partial<AccountCreateBasic> & { is_active?: boolean } = {
-      name: form.name,
-      color: form.color,
-      is_active: form.is_active,
-    };
-    await updateAccount.mutateAsync({ id: account.id, payload });
-    onOpenChange(false);
+    void saveEdit(account.id, { name: form.name, color: form.color, is_active: form.is_active });
   }
 
   const showOAuthEditView = isEdit && account?.protocol === "oauth_microsoft";
@@ -315,7 +329,7 @@ export default function AccountEditorModal({
                       Cancel
                     </button>
                     <button
-                      onClick={isEdit ? handleUpdateBasic : handleCreate}
+                      onClick={() => void (isEdit ? handleUpdateBasic() : handleCreate())}
                       disabled={isSaving || !form.name || !form.imap_host}
                       className="glass-button-primary"
                     >
@@ -326,6 +340,15 @@ export default function AccountEditorModal({
               )}
             </>
           )}
+          <ConfirmDialog
+            open={replacement !== null}
+            onOpenChange={(open) => { if (!open) setReplacement(null); }}
+            title="Replace mailbox?"
+            description="InboxOne will clear this account’s downloaded mail and folder settings and sync the new mailbox. Mail on the server will be kept."
+            confirmLabel="Replace mailbox"
+            destructive
+            onConfirm={() => { if (replacement) void saveEdit(replacement.id, replacement.payload); }}
+          />
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

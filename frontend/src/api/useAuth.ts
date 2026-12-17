@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { api } from "./client";
+import { endSession } from "./session";
 
 interface AuthStatus {
   authenticated: boolean;
@@ -23,8 +24,7 @@ export function useAuth() {
   const logout = useMutation({
     mutationFn: () => api.post<AuthStatus>("/api/auth/logout"),
     onSuccess: () => {
-      queryClient.clear();
-      queryClient.invalidateQueries({ queryKey: ["auth"] });
+      endSession(true);
     },
   });
 

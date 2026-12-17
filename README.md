@@ -145,7 +145,11 @@ docker exec -it inboxone python -m app.cli reset-password
 ```
 
 This prompts for a new password and updates it immediately, without needing to know the
-old one - no need to touch `.env` or restart anything.
+old one. A reset invalidates all existing sessions, including live connections.
+Sessions expire after 30 days. **Sign out** is available in the status bar on
+desktop and mobile. Signing out clears open mail, drafts and pending actions in
+tabs sharing the session. Changes already submitted to a provider may still
+complete. Sign in again after upgrading from an earlier session format.
 
 ## Data & privacy model
 
@@ -158,12 +162,27 @@ old one - no need to touch `.env` or restart anything.
   download them and are not persisted to disk by inboxone.
 - IMAP/SMTP passwords and Microsoft OAuth tokens are encrypted at rest with
   `ENCRYPTION_KEY` and decrypted in memory when needed for a connection.
-- Deleting a message moves it to the account's Trash or Deleted Items folder on the
-  provider; inboxone does not permanently erase it.
-- Sent replies and forwards are saved in the sending account's Sent folder at the
-  provider. SMTP accounts use IMAP to save the copy; Gmail and Microsoft accounts
-  use their provider's automatic Sent storage. If a message is sent but saving its
-  copy fails, inboxone displays a warning so you do not accidentally send it again.
+- The sandboxed reader strips sender styles and embedded content. **Load external
+  images** allows remote images for the open message until you switch away.
+  Image hosts can see your IP address and may track opens. HTTP and HTTPS links
+  open in a separate tab without sending a referrer. Replies and forwards omit
+  remote images even after you load them in the reader.
+- Replies use valid Reply-To addresses when available and otherwise use From.
+  Forwards include the message text. A confirmation appears before original
+  attachments are omitted.
+- Deletion moves mail to Trash using IMAP MOVE or UIDPLUS. If the server cannot
+  safely remove just the selected messages, or Trash is unavailable, deletion
+  fails. After an interrupted move, check both folders before retrying.
+- Server acceptance does not guarantee delivery. If SMTP refuses every recipient,
+  edit the draft and try again. If it accepts some recipients, the result lists
+  refused addresses and disables resending. Send a separate message only to the
+  refused addresses. A failure to save the Sent copy appears separately. Gmail
+  and Microsoft normally save Sent copies automatically.
+- Updating a password retains local mail. Changing the IMAP host or username
+  requires confirmation. Replacement clears that account's local metadata, folder
+  choices and pending work, then discovers the new mailbox. Provider mail stays
+  intact. Microsoft reconnect requires the same verified account and tenant.
+  Add a separate account to switch Microsoft identities.
 
 Read and unread changes, including marking a message as read when it opens, are
 queued in the current tab. Each account processes its changes in order, and
@@ -319,7 +338,9 @@ never contacts real mail accounts. With `playwright-core` and Chromium available
 if using a system Chromium, and `PLAYWRIGHT_MODULE` if the package is installed
 outside the frontend. This checks live messages/counts, notification history suppression,
 reconnection, activity lifetimes and foreground priority, status colors, retry controls,
-Settings, and the mobile status bar and dialog.
+Settings, and the mobile status bar and dialog. It also checks sign-in, session
+expiry, sign-out, external request blocking, reply and forward behavior, partial
+SMTP acceptance, and delete undo using synthetic messages.
 
 ## Known limitations / roadmap
 

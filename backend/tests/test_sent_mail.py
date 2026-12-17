@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 import pytest_asyncio
+from aiosmtplib.errors import SMTPRecipientRefused, SMTPRecipientsRefused
+from aiosmtplib.response import SMTPResponse
 from fastapi import FastAPI
 from imapclient import IMAPClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -24,10 +26,11 @@ def mailbox(monkeypatch):
     client.search.return_value = []
     client.has_capability.return_value = False
     connect = AsyncMock(return_value=client)
-    send = AsyncMock()
+    send = AsyncMock(return_value=(True, []))
+    send_basic_auth = smtp_client.send_basic_auth
     monkeypatch.setattr(outgoing_mail, "open_imap_connection", connect)
     monkeypatch.setattr(smtp_client, "send_basic_auth", send)
-    return SimpleNamespace(client=client, connect=connect, send=send)
+    return SimpleNamespace(client=client, connect=connect, send=send, send_basic_auth=send_basic_auth)
 
 
 @pytest_asyncio.fixture
@@ -109,12 +112,13 @@ async def test_send_saves_copy_in_sending_account(api, mailbox, action, switch_a
         mailbox.client.find_special_folder.assert_called_once_with(b"\\Sent")
         mailbox.client.append.assert_not_called()
         transmitted.append(message.as_bytes(policy=SMTP))
+        return True, []
 
     mailbox.send.side_effect = capture
     response = await send_message(api, action, account.id if switch_account else None)
 
     assert response.status_code == 200
-    assert response.json() == {"sent": True, "warning": None}
+    assert response.json() == {"sent": True, "warning": None, "rejected_recipients": []}
     mailbox.connect.assert_awaited_once_with(api.db, account)
     mailbox.send.assert_awaited_once()
     assert mailbox.send.call_args.kwargs == {
@@ -156,12 +160,53 @@ async def test_save_failure_reports_success_with_warning(api, mailbox, action):
 
     assert response.status_code == 200
     assert response.json()["sent"] is True
-    assert "was sent" in response.json()["warning"]
-    assert "Do not send it again" in response.json()["warning"]
+    assert "could not be saved" in response.json()["warning"]
+    assert response.json()["rejected_recipients"] == []
     mailbox.send.assert_awaited_once()
     mailbox.client.append.assert_called_once()
     mailbox.client.logout.assert_called_once()
     assert api.original.is_answered == (action == "reply")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["reply", "forward"])
+async def test_partial_smtp_acceptance_and_failed_sent_copy(api, mailbox, monkeypatch, action):
+    submission = AsyncMock(
+        return_value=({"cc@example.com": SMTPResponse(550, "Recipient unavailable")}, "Queued")
+    )
+    monkeypatch.setattr(smtp_client, "send_basic_auth", mailbox.send_basic_auth)
+    monkeypatch.setattr(smtp_client.aiosmtplib, "send", submission)
+    mailbox.client.append.side_effect = RuntimeError("Quota exceeded")
+
+    response = await send_message(api, action)
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["sent"] is True
+    assert result["rejected_recipients"] == ["cc@example.com"]
+    assert "could not be saved" in result["warning"]
+    assert api.original.is_answered == (action == "reply")
+    submission.assert_awaited_once()
+    mailbox.client.append.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["reply", "forward"])
+async def test_complete_smtp_refusal_does_not_save_or_mark_answered(api, mailbox, monkeypatch, action):
+    recipients = ["recipient@example.com", "cc@example.com", "hidden@example.com"]
+    refusal = SMTPRecipientsRefused(
+        [SMTPRecipientRefused(550, "Recipient unavailable", address) for address in recipients]
+    )
+    monkeypatch.setattr(smtp_client, "send_basic_auth", mailbox.send_basic_auth)
+    monkeypatch.setattr(smtp_client.aiosmtplib, "send", AsyncMock(side_effect=refusal))
+
+    response = await send_message(api, action)
+
+    assert response.status_code == 200
+    assert response.json() == {"sent": False, "warning": None, "rejected_recipients": recipients}
+    assert api.original.is_answered is False
+    mailbox.client.append.assert_not_called()
+    mailbox.client.logout.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -191,7 +236,7 @@ async def test_logout_failure_does_not_report_send_failure(api, mailbox):
     response = await send_message(api, "reply")
 
     assert response.status_code == 200
-    assert response.json() == {"sent": True, "warning": None}
+    assert response.json() == {"sent": True, "warning": None, "rejected_recipients": []}
     mailbox.client.append.assert_called_once()
 
 
@@ -214,7 +259,7 @@ async def test_gmail_relies_on_provider_copy(api, mailbox, action):
     response = await send_message(api, action)
 
     assert response.status_code == 200
-    assert response.json() == {"sent": True, "warning": None}
+    assert response.json() == {"sent": True, "warning": None, "rejected_recipients": []}
     mailbox.send.assert_awaited_once()
     mailbox.connect.assert_not_awaited()
     mailbox.client.append.assert_not_called()
@@ -234,7 +279,7 @@ async def test_microsoft_uses_graph_sent_storage(api, mailbox, monkeypatch, acti
     response = await send_message(api, action)
 
     assert response.status_code == 200
-    assert response.json() == {"sent": True, "warning": None}
+    assert response.json() == {"sent": True, "warning": None, "rejected_recipients": []}
     assert post.call_args.kwargs["json"]["saveToSentItems"] is True
     mailbox.send.assert_not_awaited()
     mailbox.connect.assert_not_awaited()
@@ -270,3 +315,29 @@ def test_missing_sent_folder_is_created_in_personal_namespace(prefix):
     expected = (prefix or "") + "Sent"
     assert imap_client.ensure_sent_folder(client) == expected
     client.create_folder.assert_called_once_with(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ["請求書.pdf", None, 'a "file"; 100%#.pdf'])
+async def test_download_preserves_attachment(api, monkeypatch, filename):
+    from email.message import EmailMessage
+    from urllib.parse import quote
+
+    mime = EmailMessage()
+    mime["From"] = "sender@example.test"
+    mime["Reply-To"] = "other@example.test"
+    mime.set_content("See attachment")
+    data = b"\0\xff\x01\r\n"
+    mime.add_attachment(data, maintype="application", subtype="pdf", filename=filename)
+    monkeypatch.setattr(routes_messages, "_fetch_raw", AsyncMock(return_value=mime.as_bytes()))
+    path = f"/api/messages/{api.original.id}"
+    detail = (await api.client.get(path, params={"mark_seen": "false"})).json()
+    assert detail["reply_to"] == ["other@example.test"]
+    attachment, = detail["attachments"]
+    assert attachment["filename"] == filename
+    response = await api.client.get(f"{path}/attachments/{attachment['part_index']}")
+    assert response.content == data
+    assert response.headers["content-type"] == "application/pdf"
+    assert response.headers["content-disposition"].endswith(
+        "filename*=UTF-8''" + quote(filename or "attachment", safe="")
+    )

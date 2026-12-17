@@ -13,7 +13,7 @@ export default function OAuthMicrosoftLinkFlow({
   const [color, setColor] = useState("#0F6CBD");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [clientId, setClientId] = useState("");
-  const { start, poll, flowId } = useMicrosoftOAuthFlow(reconnectAccountId);
+  const { start, poll, flowId, reset } = useMicrosoftOAuthFlow(reconnectAccountId);
 
   if (poll.data?.status === "complete") {
     return (
@@ -32,7 +32,10 @@ export default function OAuthMicrosoftLinkFlow({
     return (
       <div className="space-y-3 text-sm">
         {poll.data?.status === "error" ? (
-          <p className="text-red-600">{poll.data.error}</p>
+          <>
+            <p role="alert" className="text-red-600">{poll.data.error}</p>
+            <button type="button" className="glass-button" onClick={reset}>Try again</button>
+          </>
         ) : (
           <>
             <p>

@@ -1,9 +1,11 @@
 import { activityLabel, useActivityStore, visibleWork } from "../store/activityStore";
 import ConnectionStatus from "./ConnectionStatus";
 import { useConnections, useTriggerSync } from "../api/useSync";
+import { useAuth } from "../api/useAuth";
 import { toast } from "../store/toastStore";
 
 export default function StatusBar() {
+  const { logout } = useAuth();
   const refresh = useTriggerSync();
   const connections = useConnections();
   const local = useActivityStore((s) => s.local);
@@ -26,6 +28,12 @@ export default function StatusBar() {
           onError: (error) => toast(error instanceof Error ? error.message : "Could not request refresh"),
         })}>
         Refresh all
+      </button>
+      <button type="button" className="glass-button shrink-0" disabled={logout.isPending}
+        onClick={() => logout.mutate(undefined, {
+          onError: () => toast("Could not sign out. Try again."),
+        })}>
+        Sign out
       </button>
     </footer>
   );

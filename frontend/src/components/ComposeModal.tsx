@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { useAccounts } from "../api/useAccounts";
 import { ApiError } from "../api/client";
-import { useForward, useReply } from "../api/useMessages";
+import { useForward, useReply, type SendResult } from "../api/useMessages";
 import { useUiStore } from "../store/uiStore";
 import ConfirmDialog from "./ConfirmDialog";
 import { XIcon } from "./icons";
@@ -30,9 +30,11 @@ export default function ComposeModal() {
   const [cc, setCc] = useState("");
   const [subject, setSubject] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
-  const [sendWarning, setSendWarning] = useState<string | null>(null);
+  const [sendResult, setSendResult] = useState<SendResult | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const dirtyRef = useRef(false);
+  const sendingRef = useRef(false);
+  const mailboxRevisions = useRef(new Map<number, number>());
 
   const editor = useEditor({
     extensions: [StarterKit],
@@ -44,17 +46,27 @@ export default function ComposeModal() {
 
   useEffect(() => {
     if (!compose.open) return;
+    mailboxRevisions.current = new Map(accounts?.map((account) => [account.id, account.mailbox_revision]));
     setAccountId(compose.defaultAccountId);
     setTo(compose.defaultTo.join(", "));
     setCc("");
     setSubject(compose.defaultSubject);
     setSendError(null);
-    setSendWarning(null);
+    setSendResult(null);
     setConfirmDiscard(false);
     // setContent doesn't emit an update event, so this doesn't mark the draft dirty.
     editor?.commands.setContent(`<p></p>${compose.quotedHtml}`);
     dirtyRef.current = false;
   }, [compose.open]);
+
+  useEffect(() => {
+    if (!compose.open || accountId === null) return;
+    const openedRevision = mailboxRevisions.current.get(accountId);
+    const currentRevision = accounts?.find((account) => account.id === accountId)?.mailbox_revision;
+    if (openedRevision !== undefined && currentRevision !== undefined && openedRevision !== currentRevision) {
+      closeCompose();
+    }
+  }, [accountId, accounts, closeCompose, compose.open]);
 
   if (!compose.open) return null;
 
@@ -65,37 +77,49 @@ export default function ComposeModal() {
   // Esc, overlay click, the X, and Cancel all land here - a dirty draft asks
   // for confirmation instead of being silently thrown away.
   function requestClose() {
+    if (sendingRef.current) return;
     if (dirtyRef.current) setConfirmDiscard(true);
     else closeCompose();
   }
 
   async function handleSend() {
-    if (!compose.sourceMessageId || !editor || sendWarning || sendMutation.isPending) return;
+    if (!compose.sourceMessageId || !editor || sendResult?.sent || sendingRef.current) return;
     const toAddrs = parseAddrs(to);
     if (toAddrs.length === 0) {
       setSendError("Add at least one recipient.");
       return;
     }
     setSendError(null);
+    setSendResult(null);
+    sendingRef.current = true;
     try {
       const result = await sendMutation.mutateAsync({
         id: compose.sourceMessageId,
         accountId: accountId ?? undefined,
+        mailboxRevision: accountId === null ? undefined : mailboxRevisions.current.get(accountId),
         to: toAddrs,
         cc: parseAddrs(cc),
         subject,
         bodyHtml: editor.getHTML(),
       });
-      dirtyRef.current = false;
-      if (result.warning) {
-        setSendWarning(result.warning);
+      if (!result.sent) {
+        dirtyRef.current = true;
+        setSendResult(result);
+      } else if (result.warning || result.rejected_recipients.length > 0) {
+        dirtyRef.current = false;
+        setSendResult(result);
       } else {
+        dirtyRef.current = false;
         closeCompose();
       }
     } catch (err) {
-      setSendError(err instanceof ApiError ? err.message : "Failed to send - try again.");
+      setSendError(err instanceof ApiError ? err.message : "Message submission failed.");
+    } finally {
+      sendingRef.current = false;
     }
   }
+
+  const accepted = sendResult?.sent === true;
 
   return (
     <Dialog.Root open={compose.open} onOpenChange={(open) => !open && requestClose()}>
@@ -104,7 +128,7 @@ export default function ComposeModal() {
         <Dialog.Content className="glass-panel fixed left-1/2 top-1/2 flex h-[80vh] w-full max-w-2xl -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden">
           <div className="glass-divider flex items-center justify-between border-b px-5 py-3">
             <Dialog.Title className="font-medium">
-              {sendWarning ? "Message sent" : compose.mode === "forward" ? "Forward message" : "Reply"}
+              {accepted ? "Message accepted by server" : compose.mode === "forward" ? "Forward message" : "Reply"}
             </Dialog.Title>
             <Dialog.Description className="sr-only">
               Write and send a {compose.mode} of this message.
@@ -118,11 +142,29 @@ export default function ComposeModal() {
           </div>
 
           {sendMutation.isPending && <p role="status" className="px-5 py-2 text-sm">Sending…</p>}
-          {sendWarning ? (
-            <div role="alert" className="flex-1 px-5 py-4 text-sm">
-              {sendWarning}
+          {sendResult && (
+            <div role="alert" className="max-h-40 shrink-0 space-y-2 overflow-auto px-5 py-3 text-sm">
+              <p>
+                {accepted
+                  ? sendResult.rejected_recipients.length > 0
+                    ? "The sending server accepted the message for delivery to the remaining recipients."
+                    : "The sending server accepted the message for delivery."
+                  : "The sending server rejected every recipient. Edit the addresses before trying again."}
+              </p>
+              {sendResult.rejected_recipients.length > 0 && (
+                <>
+                  <p>Rejected recipients</p>
+                  <ul className="list-disc break-all pl-5">
+                    {sendResult.rejected_recipients.map((address) => (
+                      <li key={address}>{address}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              {sendResult.warning && <p>{sendResult.warning}</p>}
             </div>
-          ) : (
+          )}
+          {!accepted && (
             <>
               <div className="space-y-2 px-5 py-3">
                 <div className="flex items-center gap-2 text-sm">
@@ -201,9 +243,9 @@ export default function ComposeModal() {
             </p>
             <div className="flex shrink-0 gap-2">
               <button onClick={requestClose} className="glass-button">
-                {sendWarning ? "Close" : "Cancel"}
+                {accepted ? "Close" : "Cancel"}
               </button>
-              {!sendWarning && (
+              {!accepted && (
                 <button
                   onClick={handleSend}
                   disabled={sendMutation.isPending}

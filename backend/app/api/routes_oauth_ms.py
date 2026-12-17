@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 
@@ -10,6 +12,8 @@ from app.schemas.oauth import (
     MicrosoftOAuthStartResponse,
 )
 from app.services import oauth_microsoft
+from app.sync import worker
+from app.sync.mailbox_state import configuration_locks
 
 router = APIRouter(
     prefix="/api/accounts/oauth/microsoft", tags=["oauth"], dependencies=[Depends(require_session)]
@@ -43,7 +47,9 @@ async def reconnect(account_id: int, db: DBSession) -> MicrosoftOAuthStartRespon
     if account.protocol != Protocol.OAUTH_MICROSOFT.value:
         raise HTTPException(status_code=400, detail="Not an Outlook/Microsoft 365 account")
 
-    flow = await oauth_microsoft.start_device_flow(account.oauth_client_id, account.oauth_tenant or "common")
+    flow = await oauth_microsoft.start_device_flow(
+        account.oauth_client_id, account.oauth_tenant or "common"
+    )
     _pending_metadata[flow["flow_id"]] = {"mode": "reconnect", "account_id": account_id}
     return MicrosoftOAuthStartResponse(**flow)
 
@@ -53,6 +59,8 @@ async def poll(flow_id: str, db: DBSession) -> MicrosoftOAuthPollResponse:
     result = oauth_microsoft.poll_device_flow(flow_id)
 
     if result["status"] != "complete":
+        if result["status"] == "error":
+            _pending_metadata.pop(flow_id, None)
         return MicrosoftOAuthPollResponse(status=result["status"], error=result.get("error"))
 
     meta = _pending_metadata.pop(flow_id, None)
@@ -62,18 +70,35 @@ async def poll(flow_id: str, db: DBSession) -> MicrosoftOAuthPollResponse:
     from app.sync.scheduler import schedule_account_sync
 
     if meta["mode"] == "reconnect":
-        account_result = await db.execute(select(Account).where(Account.id == meta["account_id"]))
-        account = account_result.scalar_one_or_none()
-        if account is None:
-            raise HTTPException(status_code=404, detail="Account not found")
-        account.oauth_token_cache_enc = result["token_cache"]
-        if result.get("username"):
-            account.imap_username = result["username"]
-        account.last_sync_status = None
-        account.last_sync_error = None
-        await db.commit()
-        schedule_account_sync(account.id)
-        return MicrosoftOAuthPollResponse(status="complete", account_id=account.id)
+        account_id = meta["account_id"]
+        async with (
+            configuration_locks.setdefault(account_id, asyncio.Lock()),
+            worker._account_locks.setdefault(account_id, asyncio.Lock()),
+        ):
+            account = await db.get(Account, account_id)
+            if account is None or account.protocol != Protocol.OAUTH_MICROSOFT.value:
+                raise HTTPException(status_code=404, detail="Microsoft account not found")
+            existing = oauth_microsoft.mailbox_identity(
+                account.oauth_token_cache_enc, account.imap_username
+            )
+            username = result.get("username")
+            connected = oauth_microsoft.mailbox_identity(result["token_cache"], username)
+            if (
+                existing is None
+                or existing != connected
+                or account.imap_username.casefold() != username.casefold()
+            ):
+                return MicrosoftOAuthPollResponse(
+                    status="error",
+                    error="Microsoft signed in to a different or unverified mailbox. "
+                    "Reconnect using the original Microsoft account.",
+                )
+            account.oauth_token_cache_enc = result["token_cache"]
+            account.last_sync_status = None
+            account.last_sync_error = None
+            await db.commit()
+            schedule_account_sync(account.id)
+            return MicrosoftOAuthPollResponse(status="complete", account_id=account.id)
 
     account = Account(
         name=meta["name"],

@@ -10,6 +10,7 @@ from email.policy import SMTP
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Account
+from app.schemas.message import SendResult
 from app.services import imap_client, smtp_client
 from app.services.account_connection import open_imap_connection
 
@@ -18,12 +19,8 @@ logger = logging.getLogger(__name__)
 
 async def send_smtp_and_save(
     db: AsyncSession, account: Account, message: EmailMessage
-) -> str | None:
-    """Return a warning if delivery succeeded but saving the Sent copy failed.
-
-    Failures before SMTP submission propagate normally. After submission, never
-    report a send failure that would invite the user to send the message again.
-    """
+) -> SendResult:
+    """Report server acceptance separately from the result of saving a Sent copy."""
     # Freeze MIME boundaries before SMTP serializes its own copy of the message.
     raw = message.as_bytes(policy=SMTP)
     # Gmail saves SMTP submissions itself, even if its copy appears later over
@@ -42,7 +39,7 @@ async def send_smtp_and_save(
             client = await open_imap_connection(db, account)
             sent_path = await asyncio.to_thread(imap_client.ensure_sent_folder, client)
 
-        await smtp_client.send_basic_auth(
+        sent, rejected = await smtp_client.send_basic_auth(
             message,
             host=account.smtp_host,
             port=account.smtp_port,
@@ -50,8 +47,9 @@ async def send_smtp_and_save(
             username=account.smtp_username,
             password=account.smtp_password_enc,
         )
+        result = SendResult(sent=sent, rejected_recipients=rejected)
 
-        if client is not None:
+        if sent and client is not None:
             try:
                 await asyncio.to_thread(
                     imap_client.append_sent_message,
@@ -62,10 +60,7 @@ async def send_smtp_and_save(
                 )
             except Exception:
                 logger.exception("Sent mail could not be saved for account %s", account.id)
-                return (
-                    "Your message was sent, but its copy could not be saved in the account's "
-                    "Sent folder. Do not send it again."
-                )
+                result.warning = "The copy could not be saved in the account's Sent folder."
     finally:
         if client is not None:
             try:
@@ -73,4 +68,4 @@ async def send_smtp_and_save(
             except Exception:
                 logger.exception("IMAP logout failed for account %s after sending", account.id)
 
-    return None
+    return result

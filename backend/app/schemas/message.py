@@ -58,6 +58,7 @@ class AttachmentMeta(BaseModel):
 
 
 class MessageDetail(BaseModel):
+    reply_to: list[str] = Field(default_factory=list)
     id: int
     account_id: int
     account_name: str
@@ -118,6 +119,7 @@ class MessageBatchResult(BaseModel):
 
 class OutgoingMessageRequest(BaseModel):
     account_id: int | None = None
+    mailbox_revision: int | None = Field(default=None, ge=0)
     to: list[str]
     cc: list[str] = []
     bcc: list[str] = []
@@ -131,3 +133,11 @@ class ReplyRequest(OutgoingMessageRequest):
 
 class ForwardRequest(OutgoingMessageRequest):
     pass
+
+
+class SendResult(BaseModel):
+    sent: bool = Field(
+        description="The sending server accepted submission for at least one recipient."
+    )
+    warning: str | None = None
+    rejected_recipients: list[str] = Field(default_factory=list)

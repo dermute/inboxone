@@ -157,6 +157,26 @@ def _load_app_with_cache(client_id: str, tenant: str, cache_json: str | None):
     return app, cache
 
 
+def mailbox_identity(cache_json: str | None, username: str | None) -> tuple[str, str] | None:
+    """Read the mailbox principal and tenant from the same cache used for OAuth."""
+    if not cache_json or not username:
+        return None
+    cache = msal.SerializableTokenCache()
+    try:
+        cache.deserialize(cache_json)
+        accounts = list(cache.search(msal.TokenCache.CredentialType.ACCOUNT))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if len(accounts) != 1:
+        return None
+    account = accounts[0]
+    principal = account.get("home_account_id")
+    realm = account.get("realm")
+    if (account.get("username") or "").casefold() == username.casefold() and principal and realm:
+        return principal, realm
+    return None
+
+
 def _accounts_or_none(app: msal.PublicClientApplication):
     accounts = app.get_accounts()
     return accounts[0] if accounts else None

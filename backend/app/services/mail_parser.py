@@ -58,9 +58,25 @@ def _iter_attachment_parts(msg: Message):
         index += 1
 
 
+def _reply_addresses(msg: Message) -> list[str]:
+    # Only use unambiguous, complete mailboxes. Never guess a recipient from
+    # a damaged or duplicated Reply-To header.
+    try:
+        headers = msg.get_all("Reply-To", [])
+        if len(headers) != 1 or headers[0].defects:
+            return []
+        addresses = headers[0].addresses
+        if any(not a.username or not a.domain or "," in a.addr_spec for a in addresses):
+            return []
+        return [a.addr_spec for a in addresses]
+    except (ValueError, IndexError):
+        return []
+
+
 def parse_full_message(raw: bytes) -> dict:
     msg = BytesParser(policy=default_policy).parsebytes(raw)
     header = parse_header_block(raw)
+    header["reply_to"] = _reply_addresses(msg)
 
     text_body = None
     html_body = None

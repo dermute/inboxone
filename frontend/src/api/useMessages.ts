@@ -6,9 +6,10 @@ import type { MessageDetail, MessageListPage, MessageSummary } from "./types";
 import { useAccounts } from "./useAccounts";
 import { enqueueSeen, readIntentVersion } from "../store/mailQueue";
 
-interface SendResult {
+export interface SendResult {
   sent: boolean;
   warning: string | null;
+  rejected_recipients: string[];
 }
 
 interface MessageFilters {
@@ -188,6 +189,7 @@ export function useReply() {
     mutationFn: ({
       id,
       accountId,
+      mailboxRevision,
       to,
       cc,
       bcc,
@@ -196,6 +198,7 @@ export function useReply() {
     }: {
       id: number;
       accountId?: number;
+      mailboxRevision?: number;
       to: string[];
       cc?: string[];
       bcc?: string[];
@@ -204,6 +207,7 @@ export function useReply() {
     }) =>
       api.post<SendResult>(`/api/messages/${id}/reply`, {
         account_id: accountId,
+        mailbox_revision: mailboxRevision,
         to,
         cc: cc ?? [],
         bcc: bcc ?? [],
@@ -220,6 +224,7 @@ export function useForward() {
     mutationFn: ({
       id,
       accountId,
+      mailboxRevision,
       to,
       cc,
       bcc,
@@ -228,6 +233,7 @@ export function useForward() {
     }: {
       id: number;
       accountId?: number;
+      mailboxRevision?: number;
       to: string[];
       cc?: string[];
       bcc?: string[];
@@ -236,6 +242,7 @@ export function useForward() {
     }) =>
       api.post<SendResult>(`/api/messages/${id}/forward`, {
         account_id: accountId,
+        mailbox_revision: mailboxRevision,
         to,
         cc: cc ?? [],
         bcc: bcc ?? [],

@@ -14,6 +14,8 @@ const queryRequests = [];
 const queries = new Map();
 const holds = [];
 let sequence = 0;
+let authenticated = true;
+let submission = { sent: true, warning: null, rejected_recipients: [] };
 let health = "green";
 let acceptStream = true;
 let notifications = [];
@@ -138,7 +140,9 @@ const server = http.createServer(async (req, res) => {
     if (raw) payload = JSON.parse(raw);
   }
   let body = {};
-  if (url.pathname === "/api/auth/me") body = { authenticated: true };
+  if (url.pathname === "/api/auth/login") authenticated = true;
+  if (url.pathname === "/api/auth/logout") authenticated = false;
+  if (url.pathname.startsWith("/api/auth/")) body = { authenticated };
   else if (url.pathname === "/api/settings") {
     if (req.method === "PATCH") { refreshSeconds = payload.sync_interval_seconds; event("settings"); }
     body = { sync_interval_seconds: refreshSeconds };
@@ -230,8 +234,17 @@ const server = http.createServer(async (req, res) => {
     if (url.searchParams.get("mark_seen") !== "false") item.is_seen = true;
     body = { ...item, text_body: "Message body", html_body: null,
       attachments: [{ part_index: "1", filename: "test.txt" }], references: null };
+    if (id === 80 || id === 81) Object.assign(body, {
+      reply_to: id === 80 ? ["reply@example.test"] : [],
+      from_name: '<img src="https://tracker.invalid/name">',
+      html_body: `<style>@import "https://tracker.invalid/css";</style>
+        <p style="background:url(https://tracker.invalid/background)">Readable content</p>
+        <a href="https://example.test/">Website</a><a href="javascript:void(0)">Bad</a>
+        <img src="https://tracker.invalid/${id}" srcset="https://tracker.invalid/set">
+        <iframe src="https://tracker.invalid/frame"></iframe>`,
+    });
   } else if (url.pathname.endsWith("/attachments/1")) { res.end("attachment"); return; }
-  else if (/\/(reply|forward)$/.test(url.pathname)) body = { sent: true, warning: null };
+  else if (/\/(reply|forward)$/.test(url.pathname)) body = submission;
   else if (url.pathname === "/api/messages") body = {
     items: url.searchParams.has("notifications_only") ? notifications : matching({
       account_id: url.searchParams.get("account_id"), folder_id: url.searchParams.get("folder_id"),
@@ -241,6 +254,91 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify(body));
 });
+
+async function checkMailPrivacy(page) {
+  items = [summary(80, "Private newsletter"), summary(81, "Second newsletter")];
+  updateUnreadCounts();
+  const external = [];
+  const origin = "http://127.0.0.1:" + server.address().port;
+  await page.context().route("**/*", (route) => {
+    if (new URL(route.request().url()).origin === origin) return route.continue();
+    external.push(route.request().url());
+    return route.abort();
+  });
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const login = async () => {
+    await page.getByLabel("App password").fill("synthetic");
+    await button("Sign in").click();
+    await button("Sign out").waitFor();
+  };
+  const open = async (name) => {
+    await page.getByRole("button", { name: new RegExp(name) }).click();
+    await page.getByRole("heading", { name, exact: true }).waitFor();
+  };
+  authenticated = false;
+  await page.goto(origin + "/inbox");
+  await login();
+  await open("Private newsletter");
+  const frame = page.frameLocator('iframe[title="message-body"]');
+  await frame.getByText("Readable content").waitFor();
+  assert.equal(await frame.locator("a").first().getAttribute("rel"), "noopener noreferrer");
+  assert.equal(await frame.locator("a[href]").count(), 1);
+  await button("Reply").click();
+  await page.waitForFunction(() => document.querySelector("#compose-to")?.value === "reply@example.test");
+  assert.equal(await page.locator("#compose-to").inputValue(), "reply@example.test");
+  assert.match(await page.locator(".ProseMirror").innerText(), /<img src/);
+  await button("Cancel").click();
+  await button("Forward").click();
+  await button("Forward without attachments").click();
+  const to = page.locator("#compose-to");
+  await to.fill("blocked@example.test");
+  submission = { sent: false, warning: null, rejected_recipients: ["blocked@example.test"] };
+  await button("Send").click();
+  await page.getByText(/rejected every recipient/).waitFor();
+  await to.fill("good@example.test, blocked@example.test");
+  submission = { ...submission, sent: true, warning: "Sent copy failed" };
+  await button("Send").click();
+  await page.getByText("Sent copy failed").waitFor();
+  await page.getByText("blocked@example.test", { exact: true }).waitFor();
+  assert.equal(await button("Send").count(), 0);
+  await button("Close").last().click();
+  assert.deepEqual(external, [], "reading, replying and forwarding must not contact external hosts");
+  await button("Load external images").click();
+  await waitForFixture(() => external.length, "image opt-in loads a remote image");
+  await open("Second newsletter");
+  await button("Load external images").waitFor();
+  await button("Reply").click();
+  await page.waitForFunction(() => document.querySelector("#compose-to")?.value === "sender@example.test");
+  assert.equal(await to.inputValue(), "sender@example.test");
+  assert.deepEqual(external, ["https://tracker.invalid/80"]);
+  authenticated = false;
+  for (const stream of streams) stream.write("event: session-ended\ndata: {}\n\n");
+  await page.getByLabel("App password").waitFor();
+  items = [summary(82, "New session")];
+  await login();
+  await page.getByText("New session", { exact: true }).waitFor();
+  assert.equal(await page.locator("iframe, .ProseMirror").count(), 0);
+  assert.equal(await page.getByText("Second newsletter", { exact: true }).count(), 0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await button("Sign out").click();
+  await page.getByLabel("App password").waitFor();
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await login();
+  await button("Sign out").click();
+  await page.getByLabel("App password").waitFor();
+  // A page restored from the browser back/forward cache must recheck the session.
+  await login();
+  await open("New session");
+  authenticated = false;
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+  await page.getByLabel("App password").waitFor();
+  await page.context().unrouteAll();
+  items = [];
+  updateUnreadCounts();
+  authenticated = true;
+  submission = { sent: true, warning: null, rejected_recipients: [] };
+  console.log("Browser checks passed for privacy, reply, forward, refusals, session expiry and logout.");
+}
 
 (async () => {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -262,6 +360,10 @@ const server = http.createServer(async (req, res) => {
   });
   const count = (value) => calls.filter((call) => call === value).length;
   try {
+    await checkMailPrivacy(page);
+    assert.deepEqual(errors, []);
+    if (process.argv.includes("--phase1")) return;
+    queryRequests.length = calls.length = batchCalls.length = 0;
     await page.goto("http://127.0.0.1:" + server.address().port + "/inbox");
     const footer = page.getByRole("contentinfo", { name: "Application status" });
     const connected = () => footer.getByRole("button", { name: "Connection status: Connected" });
@@ -273,7 +375,7 @@ const server = http.createServer(async (req, res) => {
     const beforeFocus = queryRequests.length;
     await page.evaluate(() => {
       window.dispatchEvent(new Event("focus"));
-      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
     });
     await page.waitForTimeout(350);
     assert.equal(queryRequests.length, beforeFocus, "focus does not restart mailbox searches");
@@ -587,7 +689,7 @@ const server = http.createServer(async (req, res) => {
   } catch (error) {
     console.error("Recent requests:", calls.slice(-25));
     console.error("Batch requests:", JSON.stringify(batchCalls));
-    console.error("Footer:", await page.locator("footer").innerText());
+    console.error("Footer:", await page.locator("footer").allInnerTexts());
     throw error;
   } finally {
     await browser.close();

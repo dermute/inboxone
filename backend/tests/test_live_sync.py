@@ -424,7 +424,13 @@ async def test_sync_api_auth_scopes_presence_retry_and_sse_cleanup(mail, monkeyp
         async def is_disconnected(self):
             return False
 
-    response = await routes_sync.events(Request())
+    async def authenticated(request, db):
+        return True
+
+    monkeypatch.setattr(routes_sync, "async_session_factory", mail.factory)
+    monkeypatch.setattr(routes_sync, "is_authenticated", authenticated)
+    async with mail.factory() as connection:
+        response = await routes_sync.events(Request(), connection)
     stream = response.body_iterator
     first = await anext(stream)
     assert '"type": "snapshot"' in first and live.subscribers
