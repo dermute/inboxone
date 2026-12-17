@@ -65,12 +65,13 @@ const secondAccount = { ...account, id: 2, name: "Other mail", folders: [
   { id: 3, imap_path: "INBOX", display_name: "Other Inbox", is_inbox: true, unread_count: 0 },
 ] };
 const accounts = [account, secondAccount];
+let extraConnections = [];
 const snapshot = () => ({ health, refresh_seconds: refreshSeconds, accounts: [{
   account_id: 1, name: account.name, color: account.color, health, folders: [{
     folder_id: 1, name: "Inbox", is_inbox: true, mode: "idle",
     state: health === "green" ? "connected" : health === "red" ? "error" : "polling",
   }],
-}] });
+}, ...extraConnections] });
 function event(type, extra = {}) {
   for (const stream of streams) stream.write("data: " + JSON.stringify({
     type, account_id: 1, folder_id: 1, ...extra,
@@ -437,10 +438,43 @@ const server = http.createServer(async (req, res) => {
     await page.getByRole("button", { name: "Back to message list", exact: true }).waitFor();
     const bounds = await footer.boundingBox();
     assert(bounds && bounds.y + bounds.height <= 844 && bounds.y > 750);
-    await connected().click();
-    await page.getByRole("dialog", { name: "Connection status" }).waitFor();
-    await page.getByRole("button", { name: "Close", exact: true }).click();
+    const sampleConnection = snapshot().accounts[0];
+    extraConnections = ["yellow", "red", "green", "green"].map((status, i) => ({
+      ...sampleConnection, account_id: i + 2, name: "Mailbox " + (i + 2), health: status,
+      error: status === "red" ? "Sync failed" : undefined,
+    }));
+    health = "red";
+    event("connection");
+    const statusButton = footer.getByRole("button", { name: "Connection status: Connection error" });
+    await statusButton.click();
+    const dialog = page.getByRole("dialog", { name: "Connection status" });
+    const summaries = dialog.locator("summary");
+    const expanded = dialog.locator("details[open]");
+    await summaries.nth(4).waitFor();
+    assert.equal(await expanded.count(), 0);
+    assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
+    for (const [i, label] of ["Error", "Warning", "Error", "OK", "OK"].entries()) {
+      await summaries.nth(i).getByText(label, { exact: true }).waitFor();
+    }
+    await summaries.nth(2).press("Enter");
+    await dialog.getByText(/Sync failed/).waitFor();
+    await dialog.getByRole("button", { name: "Retry" }).click();
+    await waitForFixture(() => count("POST /api/sync/retry?account_id=3") === 1, "retry selected account");
+    await summaries.first().click();
+    await dialog.getByText(/Last successful sync/).first().waitFor();
+    extraConnections = extraConnections.map(entry => ({ ...entry, health: "green", error: undefined }));
+    health = "green";
+    event("connection");
+    await summaries.first().getByText("OK", { exact: true }).waitFor();
+    assert.equal(await expanded.count(), 2);
+    await dialog.getByRole("button", { name: "Close" }).click();
     await page.setViewportSize({ width: 1440, height: 1000 });
+    await connected().click();
+    await summaries.nth(4).waitFor();
+    assert.equal(await expanded.count(), 0);
+    await dialog.getByRole("button", { name: "Close" }).click();
+    extraConnections = [];
+    event("connection");
     page.setDefaultTimeout(45000);
     const row = (subject) => page.getByRole("listitem").filter({ hasText: subject });
     const deleteRow = (subject) => row(subject).getByRole("button", { name: "Delete message" }).click();

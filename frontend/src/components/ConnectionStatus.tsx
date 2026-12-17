@@ -7,6 +7,12 @@ import { useConnections, useTriggerSync } from "../api/useSync";
 
 const colors: Record<string, string> = { green: "bg-green-500", yellow: "bg-yellow-500",
   red: "bg-red-500", neutral: "bg-gray-400" };
+const accountStatuses = new Map([
+  ["green", { label: "OK", color: colors.green }],
+  ["yellow", { label: "Warning", color: colors.yellow }],
+  ["red", { label: "Error", color: colors.red }],
+]);
+const unknownStatus = { label: "Unknown", color: colors.neutral };
 function date(value?: string) {
   if (!value) return "Never";
   // SQLite stores UTC timestamps without an offset.
@@ -54,25 +60,39 @@ export default function ConnectionStatus({ showLabel = false }: { showLabel?: bo
             </li>)}</ul>
           </section>}
           {query.isError && <p role="alert">Could not load connection details.</p>}
-          {query.data?.accounts.map((account) => (
-            <section key={account.account_id} className="glass-card mb-3 space-y-2 p-3 text-sm">
-              <div className="flex items-center gap-2">
-                <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: account.color }} />
-                <h2 className="flex-1 font-semibold">{account.name} · {account.health}</h2>
-                <button className="glass-button" disabled={retry.isPending}
-                  onClick={() => retry.mutate(account.account_id)}>Retry</button>
-              </div>
-              {account.error && <p>{account.error} · {date(account.error_at)}</p>}
-              {account.folders.map((folder) => (
-                <div key={folder.folder_id} className="glass-divider border-t pt-2">
-                  <p>{folder.name} · {folder.state} · {folder.mode === "idle" ? "IMAP IDLE" : folder.mode === "polling" ? `${intervalLabel} polling fallback` : "Scheduled refresh"}</p>
-                  <p className="text-xs">Last successful sync: {date(folder.last_success)}</p>
-                  {(folder.sync_error || folder.error) && <p className="text-xs text-red-600">{folder.sync_error || folder.error} · {date(folder.sync_error_at || folder.error_at)}</p>}
-                  {folder.next_retry && <p className="text-xs">Next connection attempt: {date(folder.next_retry)}</p>}
+          {query.data?.accounts.map((account) => {
+            const status = accountStatuses.get(account.health) ?? unknownStatus;
+            return (
+              <details key={account.account_id} className="glass-card mb-3 text-sm">
+                <summary className="cursor-pointer rounded-lg px-3 py-2">
+                  <span className="ml-1 inline-flex w-[calc(100%_-_1.25rem)] items-center gap-2 align-middle">
+                    <span aria-hidden="true" className="h-2.5 w-2.5 shrink-0 rounded-full"
+                      style={{ backgroundColor: account.color }} />
+                    <span className="min-w-0 flex-1 break-words font-semibold">{account.name}</span>
+                    <span className="inline-flex shrink-0 items-center gap-1.5">
+                      <span aria-hidden="true" className={`h-2 w-2 rounded-full ${status.color}`} />
+                      {status.label}
+                    </span>
+                  </span>
+                </summary>
+                <div className="glass-divider space-y-2 border-t p-3">
+                  <div className="flex justify-end">
+                    <button className="glass-button" disabled={retry.isPending}
+                      onClick={() => retry.mutate(account.account_id)}>Retry</button>
+                  </div>
+                  {account.error && <p>{account.error} · {date(account.error_at)}</p>}
+                  {account.folders.map((folder) => (
+                    <div key={folder.folder_id} className="glass-divider border-t pt-2">
+                      <p>{folder.name} · {folder.state} · {folder.mode === "idle" ? "IMAP IDLE" : folder.mode === "polling" ? `${intervalLabel} polling fallback` : "Scheduled refresh"}</p>
+                      <p className="text-xs">Last successful sync: {date(folder.last_success)}</p>
+                      {(folder.sync_error || folder.error) && <p className="text-xs text-red-600">{folder.sync_error || folder.error} · {date(folder.sync_error_at || folder.error_at)}</p>}
+                      {folder.next_retry && <p className="text-xs">Next connection attempt: {date(folder.next_retry)}</p>}
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </section>
-          ))}
+              </details>
+            );
+          })}
           {(retry.isError || refresh.isError) && <p role="alert">Could not request refresh. Please try again.</p>}
           <button className="glass-button-primary" disabled={refresh.isPending}
             onClick={() => refresh.mutate(undefined)}>Refresh all</button>
