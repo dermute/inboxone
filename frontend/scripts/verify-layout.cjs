@@ -115,12 +115,13 @@ module.exports = async function verifyLayout({ browser, base, setItems, makeMess
           assert.equal(await widthOf(sidebarHandle), originalSidebar + 16);
           assert.equal(await sidebarHandle.evaluate((handle) => getComputedStyle(handle).outlineStyle), "solid");
           const originalList = await widthOf(listHandle);
+          // The keyboard resize moves this divider. Wait for a stable, hittable target.
+          await listHandle.hover();
           const target = await listHandle.boundingBox();
-          await page.mouse.move(target.x + target.width / 2, target.y + 40);
           await page.mouse.down();
-          await page.mouse.move(target.x + target.width / 2 + 25, target.y + 40, { steps: 4 });
+          await page.mouse.move(target.x + target.width / 2 + 25, target.y + target.height / 2, { steps: 4 });
           await page.mouse.up();
-          assert.equal(await widthOf(listHandle), originalList + 25);
+          await listHandle.and(page.locator(`[aria-valuenow="${originalList + 25}"]`)).waitFor({ timeout: 5000 });
           await page.getByRole("link", { name: "Settings" }).click();
           const density = page.getByLabel("Message density");
           await density.selectOption("compact");
