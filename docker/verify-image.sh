@@ -22,6 +22,7 @@ docker exec -i -w /app/backend "$container" python - <<'PY'
 import asyncio
 import sqlite3
 import time
+from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -53,8 +54,13 @@ with httpx.Client(base_url="http://127.0.0.1:8000") as client:
     client.get("/favicon.svg").raise_for_status()
     manifest = client.get("/manifest.webmanifest")
     manifest.raise_for_status()
-    for icon in manifest.json()["icons"]:
+    manifest_data = manifest.json()
+    assert manifest_data["name"] == manifest_data["short_name"] == "inboxone"
+    for icon in manifest_data["icons"]:
         client.get(icon["src"]).raise_for_status()
+    schema = client.get("/openapi.json")
+    schema.raise_for_status()
+    assert schema.json()["info"] == {"title": "inboxone", "version": version("inboxone")}
     assets = list(Path("app/static/assets").iterdir())
     assert assets
     for asset in assets:
@@ -137,7 +143,7 @@ async def verify_mcp():
             streamable_http_client(url, http_client=client) as (read, write, _),
             ClientSession(read, write) as session,
         ):
-            assert (await session.initialize()).serverInfo.name == "InboxOne"
+            assert (await session.initialize()).serverInfo.name == "inboxone"
             assert {tool.name for tool in (await session.list_tools()).tools} == {
                 "list_accounts", "list_messages", "search_messages", "read_message"
             }

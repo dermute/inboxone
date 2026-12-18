@@ -344,7 +344,7 @@ export default function AccountEditorModal({
             open={replacement !== null}
             onOpenChange={(open) => { if (!open) setReplacement(null); }}
             title="Replace mailbox?"
-            description="InboxOne will clear this account’s downloaded mail and folder settings and sync the new mailbox. Mail on the server will be kept."
+            description="inboxone will clear this account’s downloaded mail and folder settings and sync the new mailbox. Mail on the server will be kept."
             confirmLabel="Replace mailbox"
             destructive
             onConfirm={() => { if (replacement) void saveEdit(replacement.id, replacement.payload); }}

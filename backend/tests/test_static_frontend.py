@@ -1,10 +1,17 @@
+from importlib.metadata import version
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
-from app.main import mount_frontend
+from app.core.config import Settings
+from app.main import create_app, mount_frontend
+
+
+def test_openapi_uses_package_metadata():
+    info = create_app(Settings(mcp_enabled=False)).openapi()["info"]
+    assert info == {"title": "inboxone", "version": version("inboxone")}
 
 
 @pytest.mark.asyncio
@@ -12,7 +19,7 @@ async def test_frontend_serves_only_contained_files_and_has_fixed_spa_entry(tmp_
     static = tmp_path / "static"
     for folder in ("assets", "icons"):
         (static / folder).mkdir(parents=True)
-    (static / "index.html").write_text("<html>InboxOne</html>")
+    (static / "index.html").write_text("<html>inboxone</html>")
     (static / "assets" / "app.js").write_text("alert(1)")
     (static / "icons" / "app.svg").write_text("<svg/>")
     (static / "manifest.webmanifest").write_text("{}")
@@ -25,7 +32,7 @@ async def test_frontend_serves_only_contained_files_and_has_fixed_spa_entry(tmp_
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        assert (await client.get("/settings/accounts")).text == "<html>InboxOne</html>"
+        assert (await client.get("/settings/accounts")).text == "<html>inboxone</html>"
         assert (await client.get("/assets/app.js")).text == "alert(1)"
         assert (await client.get("/icons/app.svg")).text == "<svg/>"
         assert (await client.get("/manifest.webmanifest")).json() == {}
@@ -54,7 +61,9 @@ async def test_built_frontend_deep_links_and_assets():
             assert response.content == (directory / "index.html").read_bytes()
         manifest = await client.get("/manifest.webmanifest")
         assert manifest.headers["content-type"] == "application/manifest+json"
-        for icon in manifest.json()["icons"]:
+        manifest_data = manifest.json()
+        assert manifest_data["name"] == manifest_data["short_name"] == "inboxone"
+        for icon in manifest_data["icons"]:
             assert (await client.get(icon["src"])).status_code == 200
         assert (await client.get("/favicon.svg")).status_code == 200
         for asset in (directory / "assets").iterdir():

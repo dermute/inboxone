@@ -4,11 +4,16 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   schedule:
     - cron: '30 4 * * 1'
 
 permissions:
   contents: read
+
+concurrency:
+  group: verify-and-publish-${{ github.ref_type == 'tag' && github.ref || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   backend:
@@ -44,24 +49,60 @@ jobs:
       - run: npx playwright-core install --with-deps chromium
       - run: npm run test:browser
 
-  image:
+  release-version:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted && github.repository == 'dermute/inboxone'
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      revision: ${{ steps.version.outputs.revision }}
     steps:
       - uses: actions/checkout@v7
-      - run: docker build --pull --no-cache -f docker/Dockerfile -t inboxone:verified .
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        run: bash .github/scripts/release.sh check
+
+  image:
+    needs: release-version
+    if: ${{ !cancelled() && (needs.release-version.result == 'success' || needs.release-version.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-version.outputs.revision || github.sha }}
+          persist-credentials: false
+      - if: needs.release-version.outputs.version == ''
+        run: docker build --pull --no-cache -f docker/Dockerfile -t inboxone:verified .
+      - if: needs.release-version.outputs.version != ''
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: needs.release-version.outputs.version != ''
+        run: bash .github/scripts/release.sh prepare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - run: bash docker/verify-image.sh inboxone:verified
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: docker save inboxone:verified -o /tmp/inboxone-image.tar
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: needs.release-version.outputs.version != ''
+        run: docker save --platform linux/amd64 inboxone:verified -o /tmp/inboxone-image.tar
+      - if: needs.release-version.outputs.version != '' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: actions/upload-artifact@v7
         with:
           name: verified-image
           path: /tmp/inboxone-image.tar
-          retention-days: 1
+          retention-days: ${{ needs.release-version.outputs.version != '' && 7 || 1 }}
+          overwrite: ${{ needs.release-version.outputs.version != '' }}
 
   publish:
     needs: [backend, frontend, image]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.backend.result == 'success' && needs.frontend.result == 'success' && needs.image.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -80,3 +121,28 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}:latest"
           docker tag inboxone:verified "$image"
           docker push "$image"
+
+  publish-release:
+    needs: [release-version, backend, frontend, image]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.release-version.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-version.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: verified-image
+          path: /tmp
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: bash .github/scripts/release.sh publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

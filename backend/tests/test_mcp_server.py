@@ -81,7 +81,7 @@ async def test_mcp_streamable_http(mail, monkeypatch, caplog, allow_send):
                 str(client.base_url.join("mcp")), http_client=client
             ) as (read, write, session_id), ClientSession(read, write) as session:
                 result = await session.initialize()
-                assert result.serverInfo.name == "InboxOne"
+                assert result.serverInfo.name == "inboxone"
                 assert session_id() is None
                 tools = {tool.name for tool in (await session.list_tools()).tools}
                 expected = READ_TOOLS | {"send_email", "reply_email"} if allow_send else READ_TOOLS

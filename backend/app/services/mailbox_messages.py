@@ -577,7 +577,7 @@ async def send_from_message(
                 await db.commit()
             except Exception:
                 logger.exception("Could not cache reply status for message %s", message_id)
-                warning = "InboxOne could not mark the original message as answered."
+                warning = "inboxone could not mark the original message as answered."
                 submission.warning = " ".join(filter(None, (submission.warning, warning)))
         return submission
 

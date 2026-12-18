@@ -1,4 +1,5 @@
 from contextlib import AsyncExitStack, asynccontextmanager
+from importlib.metadata import version
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -72,7 +73,7 @@ def mount_frontend(app: FastAPI, directory: Path) -> None:
 
 
 def create_app(settings: Settings) -> FastAPI:
-    app = FastAPI(title="inboxone", lifespan=lifespan)
+    app = FastAPI(title="inboxone", version=version("inboxone"), lifespan=lifespan)
     app.state.settings = settings
     app.add_middleware(SessionMiddleware, secret_key=settings.secret_key, max_age=SESSION_MAX_AGE)
 

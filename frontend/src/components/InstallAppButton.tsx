@@ -12,7 +12,7 @@ export default function InstallAppButton() {
     try {
       await install();
     } catch {
-      toast("Installation could not start. Try installing InboxOne from your browser's menu.");
+      toast("Installation could not start. Try installing inboxone from your browser's menu.");
     }
   }
 
@@ -22,7 +22,7 @@ export default function InstallAppButton() {
       onClick={handleClick}
       className="glass-hover block w-full rounded-2xl px-3 py-2 text-left text-sm text-gray-600 dark:text-gray-300"
     >
-      Install InboxOne
+      Install inboxone
     </button>
   );
 }

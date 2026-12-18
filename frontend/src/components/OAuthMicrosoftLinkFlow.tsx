@@ -109,10 +109,18 @@ export default function OAuthMicrosoftLinkFlow({
       {showAdvanced && (
         <div className="space-y-2">
           <p className="text-xs text-gray-500 dark:text-gray-400">
-            Only needed if you'd rather isolate this account under your own Azure AD app
-            registration instead of inboxone's built-in one. See the README for the one-time
-            setup steps (multi-tenant + personal accounts, public client flows enabled, delegated
-            scopes IMAP.AccessAsUser.All / Mail.Send / offline_access / User.Read).
+            Use this option to connect with your own Azure AD app registration. The{" "}
+            <a
+              href="https://github.com/dermute/inboxone/blob/main/docs/setup.md"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-indigo-600 underline dark:text-indigo-400"
+            >
+              account setup guide
+            </a>{" "}
+            covers the one-time setup steps (multi-tenant + personal accounts, public client
+            flows enabled, delegated scopes IMAP.AccessAsUser.All / Mail.Send / offline_access /
+            User.Read).
           </p>
           <div className="flex items-center gap-2">
             <span className="w-20 text-gray-600 dark:text-gray-400">Client ID</span>

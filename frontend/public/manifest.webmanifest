@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "InboxOne",
-  "short_name": "InboxOne",
+  "name": "inboxone",
+  "short_name": "inboxone",
   "description": "One inbox for all your mail accounts.",
   "lang": "en",
   "start_url": "/",

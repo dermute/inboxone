@@ -1,4 +1,4 @@
-# InboxOne performance measurements
+# inboxone performance measurements
 
 These tests use generated messages, disposable databases and fake providers.
 They measure application work on one host. Real providers add network latency,
@@ -7,7 +7,7 @@ server search costs and rate limits.
 ## Reproducing the comparison
 
 Use the development dependencies and Chromium setup from the [verification
-guide](README.md#verification). Run each workload separately on an idle host.
+guide](docs/development.md#verification). Run each workload separately on an idle host.
 For the baseline, export commit `2820667` into a separate directory, copy the
 benchmark scripts into the same relative paths and use the same dependencies.
 Build each frontend separately. No production configuration or mail is needed.

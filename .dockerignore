@@ -2,8 +2,8 @@
 .agents
 .codex
 .aws
-.env
-.env.*
+**/.env
+**/.env.*
 !.env.example
 data
 **/node_modules

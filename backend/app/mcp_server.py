@@ -18,7 +18,7 @@ def create_mcp_server(settings: Settings) -> FastMCP:
     # The SDK can log JSON-RPC payloads and validation errors.
     logging.getLogger("mcp.server").setLevel(logging.CRITICAL)
     mcp = FastMCP(
-        "InboxOne",
+        "inboxone",
         stateless_http=True,
         json_response=True,
         streamable_http_path="/mcp",
