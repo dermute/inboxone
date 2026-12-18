@@ -241,7 +241,7 @@ def recent_uids(client, uidnext: int | None, exists: int | None, count: int) -> 
     return sorted(client.search(["ALL"]))[-count:]
 
 
-def matching_uids(client, search: str = "", unread: bool = False) -> array:
+def envelope_criteria(search: str, unread: bool) -> list:
     criteria: list = ["UNSEEN"] if unread else ["ALL"]
     if search:
         # Structured criteria let IMAPClient quote user input and use literals.
@@ -250,6 +250,11 @@ def matching_uids(client, search: str = "", unread: bool = False) -> array:
             ["SUBJECT", search],
             ["OR", ["FROM", search], ["OR", ["TO", search], ["CC", search]]],
         ]
+    return criteria
+
+
+def matching_uids(client, search: str = "", unread: bool = False) -> array:
+    criteria = envelope_criteria(search, unread)
     if supports(client, "SORT"):
         try:
             return array("I", client.sort(["REVERSE", "DATE"], criteria, charset="UTF-8"))

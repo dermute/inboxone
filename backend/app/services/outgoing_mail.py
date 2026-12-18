@@ -65,8 +65,12 @@ async def send_smtp_and_save(
                     raw,
                     str(message["Message-ID"]),
                 )
-            except Exception:
-                logger.exception("Sent mail could not be saved for account %s", account.id)
+            except Exception as exc:  # noqa: BLE001 - delivery already succeeded
+                logger.warning(
+                    "Sent mail could not be saved for account %s (%s)",
+                    account.id,
+                    type(exc).__name__,
+                )
                 result.warning = "The copy could not be saved in the account's Sent folder."
     finally:
         if client is not None:
@@ -120,3 +124,12 @@ async def send(
                 "Mail submission failed for account %s (%s)", account.id, type(exc).__name__
             )
             raise ServiceError(502, "Could not submit message to the mail server") from exc
+
+
+async def send_mime(db: AsyncSession, account: Account, message: EmailMessage) -> SendResult:
+    with activity.track(f"Sending from {account.name}…", kind="send", account_id=account.id):
+        if account.protocol == Protocol.OAUTH_MICROSOFT.value:
+            token = await get_graph_token(db, account)
+            await graph_client.send_mime(access_token=token, raw=message.as_bytes(policy=SMTP))
+            return SendResult(sent=True)
+        return await send_smtp_and_save(db, account, message)

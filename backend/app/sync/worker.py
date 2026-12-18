@@ -119,6 +119,9 @@ async def cache_headers(
             cached[header.uid] = message
             changed = True
         messages.append(message)
+        if header.internaldate is not None and message.received_at != header.internaldate:
+            message.received_at = header.internaldate
+            changed = True
         if notifications and folder.notification_uid is not None:
             eligible = header.uid > folder.notification_uid
             if eligible and not message.notification_eligible:

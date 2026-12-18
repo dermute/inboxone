@@ -1,3 +1,5 @@
+from base64 import b64encode
+
 import httpx
 
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
@@ -42,3 +44,16 @@ async def send_mail(
             json={"message": message, "saveToSentItems": True},
         )
         resp.raise_for_status()
+
+
+async def send_mime(*, access_token: str, raw: bytes) -> None:
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(
+            f"{GRAPH_BASE}/me/sendMail",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "text/plain",
+            },
+            content=b64encode(raw),
+        )
+        response.raise_for_status()

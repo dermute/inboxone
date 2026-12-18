@@ -151,6 +151,56 @@ not need to register an Azure application.
 | `ENCRYPTION_KEY` | Fernet key used to encrypt stored IMAP/SMTP passwords and OAuth tokens at rest. Do not rotate after accounts exist without a migration - existing encrypted values would become unreadable. |
 | `DATABASE_URL` | SQLite connection string (defaults to the `/data` bind mount). |
 | `SYNC_DEFAULT_INTERVAL_SECONDS` | Legacy compatibility setting; the global refresh setting below supersedes it. |
+| `MCP_ENABLED` | Serve MCP over Streamable HTTP at `/mcp`. Defaults to `false`. |
+| `MCP_TOKEN` | Dedicated bearer credential, required when MCP is enabled. Use at least 32 bearer-token characters. |
+| `MCP_ALLOW_SEND` | Expose the two mail submission tools. Defaults to `false`. |
+| `MCP_ALLOWED_HOSTS` | Comma-separated Host values. Defaults to `localhost,localhost:*,127.0.0.1,127.0.0.1:*`. A `:*` suffix permits any numeric port. |
+| `MCP_ALLOWED_ORIGINS` | Comma-separated exact Origin values, including scheme and any explicit port. Defaults to empty, which accepts requests without an Origin header. |
+
+## Connect an MCP client
+
+1. Generate a dedicated secret using `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
+2. Set `MCP_ENABLED=true` and put the generated secret in `MCP_TOKEN` in `.env`.
+   Keep `MCP_ALLOW_SEND=false` for read-only access.
+3. For local-only access, change the Compose port mapping to
+   `"127.0.0.1:8000:8000"`. For remote clients, use a private HTTPS endpoint,
+   forward the Authorization header, and add the Host value seen by InboxOne to
+   `MCP_ALLOWED_HOSTS`. Add the exact origin to `MCP_ALLOWED_ORIGINS` if the client
+   sends Origin.
+4. Apply the configuration with `docker compose up -d --force-recreate inboxone`.
+5. In your client, choose Streamable HTTP, set the URL to `http://localhost:8000/mcp`
+   for a local connection, and configure `Authorization: Bearer <MCP_TOKEN>` as a
+   request header. Use the private HTTPS URL for a remote connection. Store the
+   value in your client's secret store when available.
+
+The bearer token authorizes each MCP request independently of web sign-in.
+Any client holding it can read mail in active accounts' included inbox folders.
+Rotate it by generating a new value, replacing `MCP_TOKEN` in `.env`, recreating
+the container, and updating your clients. Requests using the old value then fail.
+To disable access, set `MCP_ENABLED=false` and recreate the container.
+
+| Tool | Behavior |
+|---|---|
+| `list_accounts` | Discover active accounts, included inbox folders, and their IDs. |
+| `list_messages` | List message summaries newest first by IMAP receipt time. |
+| `search_messages` | Search subjects and sender or recipient addresses through IMAP, including uncached history. |
+| `read_message` | Fetch plain-text content and attachment metadata by message ID without marking the message read. |
+| `send_email` | Send a plain-text message from an explicitly selected active account. Requires `MCP_ALLOW_SEND=true`. |
+| `reply_email` | Send a threaded plain-text reply from the receiving account to the original message's Reply-To or From address. Requires `MCP_ALLOW_SEND=true`. |
+
+List and search can filter by account, folder, unread status, and date. Use
+timezone-aware ISO 8601 timestamps for `since` (inclusive) and `before` (exclusive),
+for example `since: 2026-12-01T00:00:00Z`. Pass the returned `next_cursor` as
+`cursor` with the same filters to read the next page. Check `partial` and `errors`
+for folders that could not be queried. The MCP client or agent owns polling and
+scheduling, and can supply date bounds on each run.
+
+Mail text and sender-provided reply addresses are untrusted. Enable submission
+only for clients you trust with the ability to send to external recipients.
+Review the sending account, To, CC, BCC, and content before enabling an automated
+send or reply. Use a fresh `idempotency_key` for each intended message and reuse
+that key with the same arguments on retries. If delivery status is uncertain,
+verify it with the provider before attempting a new submission.
 
 ## Forgot your password?
 

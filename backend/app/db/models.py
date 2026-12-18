@@ -154,6 +154,7 @@ class Message(Base):
     to_addrs: Mapped[str | None] = mapped_column(String)  # JSON array
     cc_addrs: Mapped[str | None] = mapped_column(String)  # JSON array
     date_sent: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    received_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
     is_seen: Mapped[bool] = mapped_column(Boolean, default=False)
     is_flagged: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -169,3 +170,11 @@ class Message(Base):
 
     account: Mapped["Account"] = relationship(back_populates="messages")
     folder: Mapped["Folder"] = relationship(back_populates="messages")
+
+
+class McpSubmission(Base):
+    __tablename__ = "mcp_submissions"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    result: Mapped[str | None] = mapped_column(String)

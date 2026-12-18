@@ -386,6 +386,33 @@ async def test_inbox_filters_search_explicit_folder_bulk_read_and_counts(mail):
 
 
 @pytest.mark.asyncio
+async def test_folder_exclusion_waits_for_mailbox_work(mail, monkeypatch):
+    await worker.sync_account(mail.account_id)
+    lock = mailbox_state.mailbox_lock(mail.account_id)
+    update_waiting = asyncio.Event()
+
+    def update_lock(account_id):
+        assert account_id == mail.account_id
+        assert mailbox_state.configuration_lock(account_id).locked()
+        update_waiting.set()
+        return lock
+
+    monkeypatch.setattr(routes_accounts, "mailbox_lock", update_lock)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock:
+            response = tasks.create_task(
+                mail.client.put(
+                    f"/api/accounts/{mail.account_id}/folders",
+                    json={"folders": [{"imap_path": "INBOX", "is_inbox": False}]},
+                )
+            )
+            await update_waiting.wait()
+            assert (await folders(mail))["INBOX"]["is_inbox"]
+        assert (await response).status_code == 200
+    assert not (await folders(mail))["INBOX"]["is_inbox"]
+
+
+@pytest.mark.asyncio
 async def test_reading_any_folder_and_missing_remote_message(mail):
     mail.mailbox.folders["Archive/Old"][1] = ()
     await worker.sync_account(mail.account_id)

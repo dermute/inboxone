@@ -474,10 +474,12 @@ async def _load_message(db: AsyncSession, message_id: int) -> Message:
 
 
 async def get_message(
-    message_id: int, db: AsyncSession, mark_seen: bool = True
+    message_id: int, db: AsyncSession, mark_seen: bool = True, *, included_only: bool = False
 ) -> tuple[Message, dict]:
     async with _message_mailboxes(db, message_id):
         message = await _load_message(db, message_id)
+        if included_only and (not message.account.is_active or not message.folder.is_inbox):
+            raise ServiceError(404, "Message not found")
 
         parsed = await _fetch_and_parse(db, message, mark_seen=mark_seen)
 
@@ -578,3 +580,29 @@ async def send_from_message(
                 warning = "InboxOne could not mark the original message as answered."
                 submission.warning = " ".join(filter(None, (submission.warning, warning)))
         return submission
+
+
+@asynccontextmanager
+async def reply_source(db: AsyncSession, message_id: int):
+    """Load headers without marking the original as seen, holding the mailbox lock."""
+    async with _message_mailboxes(db, message_id):
+        message = await _load_message(db, message_id)
+        if (
+            not message.account.is_active
+            or not message.folder.is_inbox
+            or message.account_id != message.folder.account_id
+        ):
+            raise ServiceError(404, "Message not found")
+        await db.commit()
+        async with _message_connection(db, message) as client:
+            headers = await run_imap_call(
+                client,
+                imap_client.fetch_headers,
+                client,
+                message.folder.imap_path,
+                [message.uid],
+                selected=True,
+            )
+        if not headers or not headers[0].header_bytes:
+            raise ServiceError(404, _MESSAGE_STALE)
+        yield message, headers[0].header_bytes

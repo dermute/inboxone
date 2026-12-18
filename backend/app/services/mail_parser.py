@@ -58,7 +58,7 @@ def _iter_attachment_parts(msg: Message):
         index += 1
 
 
-def _reply_addresses(msg: Message) -> list[str]:
+def reply_addresses(msg: Message) -> list[str]:
     # Only use unambiguous, complete mailboxes. Never guess a recipient from
     # a damaged or duplicated Reply-To header.
     try:
@@ -91,7 +91,7 @@ def parse_message_parts(
     attachment_sizes: dict[int, int | None] | None = None,
 ) -> dict:
     header = parse_header_block(header_bytes)
-    header["reply_to"] = _reply_addresses(msg)
+    header["reply_to"] = reply_addresses(msg)
     bodies = {
         key: part.get_content() if part is not None else None
         for key, part in body_parts(msg).items()

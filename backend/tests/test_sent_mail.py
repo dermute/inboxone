@@ -178,13 +178,19 @@ async def test_bcc_is_in_smtp_envelope_but_absent_from_transmitted_mime(api, mai
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["reply", "forward"])
-async def test_save_failure_reports_success_with_warning(api, mailbox, action):
+async def test_save_failure_reports_success_with_warning(api, mailbox, action, caplog, monkeypatch):
+    monkeypatch.setattr(outgoing_mail.logger, "disabled", False)
+    caplog.set_level("WARNING", logger=outgoing_mail.logger.name)
     mailbox.client.append.side_effect = RuntimeError("Quota exceeded")
     response = await send_message(api, action)
 
     assert response.status_code == 200
     assert response.json()["sent"] is True
     assert "could not be saved" in response.json()["warning"]
+    records = [record for record in caplog.records if record.name == outgoing_mail.logger.name]
+    assert len(records) == 1
+    assert records[0].getMessage().endswith("(RuntimeError)")
+    assert records[0].exc_info is None
     assert response.json()["rejected_recipients"] == []
     mailbox.send.assert_awaited_once()
     mailbox.client.append.assert_called_once()

@@ -7,7 +7,12 @@ encryption_key=$(docker run --rm --network none --entrypoint python "$image" \
 container=$(docker run -d --network none --tmpfs /data \
     -e APP_PASSWORD=synthetic -e SECRET_KEY=synthetic-only \
     -e ENCRYPTION_KEY="$encryption_key" "$image")
+mcp_container=
 cleanup() {
+    if [[ -n "$mcp_container" ]]; then
+        docker logs "$mcp_container"
+        docker rm -f "$mcp_container" >/dev/null
+    fi
     docker logs "$container"
     docker rm -f "$container" >/dev/null
 }
@@ -56,6 +61,7 @@ with httpx.Client(base_url="http://127.0.0.1:8000") as client:
         client.get(f"/assets/{asset.name}").raise_for_status()
     assert client.get("/assets/missing.js").status_code == 404
     assert client.get("/api/unknown").status_code == 404
+    assert client.get("/mcp").status_code == 404
     assert client.post("/api/auth/login", json={"password": "synthetic"}).json()["authenticated"]
     assert client.get("/api/accounts").json() == []
 
@@ -97,3 +103,51 @@ print("Packaged fake-provider sync passed")
 PY
 docker stop -t 25 "$container"
 docker logs "$container" |& grep 'Application shutdown complete'
+
+mcp_container=$(docker run -d --network none --tmpfs /data \
+    -e APP_PASSWORD=synthetic -e SECRET_KEY=synthetic-only \
+    -e ENCRYPTION_KEY="$encryption_key" -e MCP_ENABLED=true \
+    -e MCP_TOKEN=synthetic-packaged-mcp-bearer-token "$image")
+docker exec -i -w /app/backend "$mcp_container" python - <<'PY'
+import asyncio
+import os
+
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+
+async def verify_mcp():
+    url = "http://127.0.0.1:8000/mcp"
+    async with httpx.AsyncClient() as client:
+        for _ in range(60):
+            try:
+                response = await client.post(url)
+                break
+            except httpx.ConnectError:
+                await asyncio.sleep(1)
+        else:
+            raise RuntimeError("The packaged MCP endpoint did not start")
+
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+        client.headers["Authorization"] = f"Bearer {os.environ['MCP_TOKEN']}"
+        async with (
+            asyncio.timeout(10),
+            streamable_http_client(url, http_client=client) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            assert (await session.initialize()).serverInfo.name == "InboxOne"
+            assert {tool.name for tool in (await session.list_tools()).tools} == {
+                "list_accounts", "list_messages", "search_messages", "read_message"
+            }
+            accounts = await session.call_tool("list_accounts", {})
+            assert not accounts.isError
+            assert accounts.structuredContent == {"accounts": []}
+
+
+asyncio.run(verify_mcp())
+print("Packaged MCP authentication, discovery and account listing passed")
+PY
+docker stop -t 25 "$mcp_container"
+docker logs "$mcp_container" |& grep 'Application shutdown complete'

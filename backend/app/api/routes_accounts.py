@@ -269,16 +269,17 @@ async def update_account_folders(
     account_id: int, payload: FolderListUpdate, db: DBSession
 ) -> list[Folder]:
     async with configuration_lock(account_id):
-        account = await _get_account_or_404(db, account_id)
-        existing = {f.imap_path: f for f in account.folders}
-        if any(selection.imap_path not in existing for selection in payload.folders):
-            raise HTTPException(status_code=404, detail="Folder not found")
-        for selection in payload.folders:
-            folder = existing[selection.imap_path]
-            folder.is_inbox = selection.is_inbox
-            if selection.display_name:
-                folder.display_name = selection.display_name
-        await db.commit()
+        async with mailbox_lock(account_id):
+            account = await _get_account_or_404(db, account_id)
+            existing = {f.imap_path: f for f in account.folders}
+            if any(selection.imap_path not in existing for selection in payload.folders):
+                raise HTTPException(status_code=404, detail="Folder not found")
+            for selection in payload.folders:
+                folder = existing[selection.imap_path]
+                folder.is_inbox = selection.is_inbox
+                if selection.display_name:
+                    folder.display_name = selection.display_name
+            await db.commit()
         await db.refresh(account, attribute_names=["folders"])
         _sync_scheduler_upsert(account.id)
         await _populate_unread_counts(db, account.folders)
