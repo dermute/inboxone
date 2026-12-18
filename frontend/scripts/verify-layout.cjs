@@ -88,7 +88,8 @@ module.exports = async function verifyLayout({ browser, base, setItems, makeMess
             await page.getByRole("button", { name: "Close", exact: true }).tap();
           }
           await rail.waitFor({ state: "hidden" });
-          assert(await drawer.evaluate((button) => button === document.activeElement));
+          // Radix restores focus after the drawer leaves the DOM.
+          await drawer.and(page.locator(":focus")).waitFor({ timeout: 5000 });
           await row.tap();
         } else {
           await row.click();
