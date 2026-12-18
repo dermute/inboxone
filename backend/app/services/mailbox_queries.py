@@ -11,6 +11,7 @@ import logging
 import time
 import uuid
 from collections import OrderedDict, defaultdict, deque
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -52,7 +53,7 @@ class Source:
     folder_id: int
     name: str
     validity: int | None = None
-    uids: list[int] = field(default_factory=list)
+    uids: Sequence[int] = ()
     position: int = 0
     failed: bool = False
     fallback_loaded: bool = False
@@ -243,20 +244,12 @@ async def _fill_account(query, account_id, sources):
                         )
                         if validity != source.validity:
                             raise ValueError("Folder changed during query")
-                        batch = source.uids[source.position : source.position + PAGE_SIZE]
+                        batch = list(source.uids[source.position : source.position + PAGE_SIZE])
                         headers = await run_imap_call(
                             client, imap_client.fetch_headers, client, path, batch, selected=True
                         )
-                        await worker.cache_headers(db, folder, headers)
+                        _, rows = await worker.cache_headers(db, folder, headers)
                         await db.flush()
-                        rows = (
-                            await db.scalars(
-                                select(Message).where(
-                                    Message.folder_id == source.folder_id,
-                                    Message.uid.in_([header.uid for header in headers]),
-                                )
-                            )
-                        ).all()
                         source.buffer.extend(
                             sorted(
                                 (
@@ -297,18 +290,23 @@ async def _fill_cached(query):
         return
     async with async_session_factory() as db:
         statement = (
-            select(Message)
+            select(Message.id, Message.folder_id, Message.date_sent)
             .join(Folder, Message.folder_id == Folder.id)
             .join(Account, Message.account_id == Account.id)
             .where(Message.folder_id.in_(sources), Account.is_active.is_(True))
+            .execution_options(yield_per=500)
         )
         if search := query.spec.search.strip():
             statement = statement.where(envelope_matches(search))
         if query.spec.unread_only:
             statement = statement.where(Message.is_seen.is_(False))
-        for message in await db.scalars(statement):
-            if message.id not in query.emitted:
-                sources[message.folder_id].buffer.append(_sort_key(message))
+        # Snapshot the same cached matches while avoiding ORM objects and
+        # buffered envelope data for every message in an unavailable folder.
+        rows = await db.stream(statement)
+        async for batch in rows.partitions():
+            for message in batch:
+                if message.id not in query.emitted:
+                    sources[message.folder_id].buffer.append(_sort_key(message))
     for source in sources.values():
         source.buffer = deque(sorted(source.buffer, reverse=True))
         source.fallback_loaded = True

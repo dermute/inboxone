@@ -20,12 +20,7 @@ function collectRecipients({ addresses, input }: Recipients) {
   return parseRecipients([...addresses, input].join(","));
 }
 
-export default function ComposeModal() {
-  const compose = useUiStore((state) => state.compose);
-  return compose.open ? <ComposeDraft compose={compose} /> : null;
-}
-
-function ComposeDraft({ compose }: { compose: ComposeState }) {
+export default function ComposeModal({ compose }: { compose: ComposeState }) {
   const closeCompose = useUiStore((s) => s.closeCompose);
   const { data: accounts } = useAccounts();
   const reply = useReply();

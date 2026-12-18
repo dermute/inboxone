@@ -445,6 +445,44 @@ async function checkPhaseThree(browser) {
   await require("./verify-composer.cjs")(fixture);
 }
 
+async function checkDeferredFeatures(browser) {
+  authenticated = true;
+  items = [summary(8201, "Synthetic feature loading")];
+  updateUnreadCounts();
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  try {
+    const page = await context.newPage();
+    const chunks = [];
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.route(/\/assets\/(ComposeModal|SettingsAccountsPage)-[^/]+\.js$/, (route) => {
+      chunks.push(new URL(route.request().url()).pathname);
+      return route.abort();
+    });
+    await page.goto("http://127.0.0.1:" + server.address().port + "/inbox");
+    const row = page.getByRole("button", { name: /Synthetic feature loading/ });
+    await row.click();
+    const message = page.getByRole("heading", { name: "Synthetic feature loading" });
+    await message.waitFor();
+    assert.deepEqual(chunks, [], "the inbox loads without settings and composer chunks");
+
+    await page.getByRole("button", { name: "Reply", exact: true }).click();
+    await page.getByRole("dialog", { name: "Could not load the composer" }).getByRole("button", { name: "Close" }).click();
+    await message.waitFor();
+    assert.match(chunks[0], /ComposeModal-/);
+
+    await page.getByRole("link", { name: "Settings", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "Could not load settings" }).waitFor();
+    await page.getByRole("link", { name: "Back to inbox" }).click();
+    await row.waitFor();
+    assert.match(chunks[1], /SettingsAccountsPage-/);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+  console.log("Browser checks passed for on-demand feature chunks and localized download errors.");
+}
+
 (async () => {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH,
@@ -465,6 +503,10 @@ async function checkPhaseThree(browser) {
   });
   const count = (value) => calls.filter((call) => call === value).length;
   try {
+    if (process.argv.includes("--phase4")) {
+      await checkDeferredFeatures(browser);
+      return;
+    }
     if (process.argv.includes("--phase3")) {
       await checkPhaseThree(browser);
       return;
@@ -817,6 +859,7 @@ async function checkPhaseThree(browser) {
     assert(!items.some(({ id }) => id === 36), "the pane deletes a message removed from the unread list");
 
     await checkPhaseThree(browser);
+    await checkDeferredFeatures(browser);
     assert.deepEqual(errors, []);
     console.log("Browser smoke passed: live sync, mailbox search, cached bodies, optimistic flags and deletes, Undo, partial mark-all, notifications, sending, attachments, reconnects, Settings and mobile.");
   } catch (error) {

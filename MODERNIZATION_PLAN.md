@@ -10,7 +10,7 @@ Use this roadmap to improve mail correctness, reliability, maintainability, usab
 | 1. Correctness, security and privacy | Complete |
 | 2. Architecture and reliability | Complete |
 | 3. UI and user experience | Complete |
-| 4. Performance | Pending |
+| 4. Performance | Complete |
 | Optional features | Awaiting individual requests |
 
 Work through phases in order. Complete Phase 1 before broad refactoring or visual redesign.
@@ -167,16 +167,16 @@ Start with `backend/app/api/routes_messages.py` and `backend/app/services/imap_c
 
 ### 4.1 Benchmark first
 
-- [ ] Generate reproducible synthetic mailboxes of 1,000, 10,000, 50,000 and 100,000 messages.
-- [ ] Record sync duration, peak memory, database growth, search and pagination latency, and time to open mail with large attachments.
-- [ ] Measure frontend rendering, scrolling and bundle size. Record environment, dataset and procedure for repeatable comparisons.
+- [x] Generate reproducible synthetic mailboxes of 1,000, 10,000, 50,000 and 100,000 messages.
+- [x] Record sync duration, peak memory, database growth, search and pagination latency, and time to open mail with large attachments.
+- [x] Measure frontend rendering, scrolling and bundle size. Record environment, dataset and procedure for repeatable comparisons.
 
 ### 4.2 Optimize measured bottlenecks
 
-- [ ] Evaluate full UID enumeration, search snapshot memory, query plans, indexes, repeated queries and transaction counts.
-- [ ] Evaluate selective MIME retrieval to avoid downloading large attachments for body display. Preserve provider fallbacks.
-- [ ] Lazy-load settings and the composer. Evaluate list virtualization, rerenders, in-memory body cache limits, query expiration and background refresh.
-- [ ] Repeat benchmarks under equivalent conditions. Document improvements, tradeoffs and changes deferred for lack of measured benefit.
+- [x] Evaluate full UID enumeration, search snapshot memory, query plans, indexes, repeated queries and transaction counts.
+- [x] Evaluate selective MIME retrieval to avoid downloading large attachments for body display. Preserve provider fallbacks.
+- [x] Lazy-load settings and the composer. Evaluate list virtualization, rerenders, in-memory body cache limits, query expiration and background refresh.
+- [x] Repeat benchmarks under equivalent conditions. Document improvements, tradeoffs and changes deferred for lack of measured benefit.
 
 **Phase gate** — Report before-and-after measurements. Recheck synchronization correctness, provider compatibility, privacy and storage guarantees.
 
@@ -255,3 +255,12 @@ Copy this section for each handoff.
 - The frontend passed seven Node tests, TypeScript, the Vite production build and the full synthetic Chromium suite. The reader and composer regressions cover offline mail, provider errors, pending submission, partial acceptance and full failure. The production JavaScript bundle is 843.95 kB minified and 264.59 kB gzipped. The Vite bundle size warning remains.
 - The clean image built with freshly resolved Alpine bases and dependencies. Its JavaScript and CSS asset hashes matched the Chromium-tested build. The network-isolated container passed startup, fresh migration to revision 0008, static assets, SPA and API routing, login, fake-provider sync and graceful shutdown.
 - The Phase 3 gate is complete. All mail and provider checks used synthetic data. The next unfinished task is Phase 4.1, pending a separate request.
+
+## Phase 4 session report — 2026-12-18
+
+- Preserved the completed Phase 3 work as `2820667`. The [performance report](PERFORMANCE.md) includes benchmarks, environment, commands, limitations and before-and-after measurements for all four sizes.
+- Limited initial UID enumeration and steady reconciliation, packed remote UID snapshots, removed a repeated header query, streamed offline sort keys and used the existing date index for deep pagination. Basic IMAP still checks all UIDs when deletions are possible.
+- Added selective IMAP retrieval for large multipart messages with a full-fetch fallback. Message bodies and attachments remain transient. No database or credential migration was needed.
+- Deferred Settings and composer downloads, limited inactive browser bodies and reduced row rerenders. Kept the existing refresh policy and deferred virtualization. First paint and scroll timing varied across runs.
+- The five-account baseline test failed during concurrent workloads and passed in isolation. After updating the attachment fixture to mock the provider connection, all 136 backend tests passed, including upgrade, synchronization, provider fallback and attachment checks. Ruff, eight frontend tests, TypeScript, Vite and the full synthetic Chromium suite passed, including deferred feature download failures.
+- The clean container passed network-isolated startup, migrations, routing, authentication, static assets, fake-provider sync and graceful shutdown. The full Chromium suite also passed against the packaged assets. No real mail or provider accounts were used. The optional backlog remains separate.

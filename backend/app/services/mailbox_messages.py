@@ -17,7 +17,7 @@ from app.schemas.message import (
     ReplyRequest,
     SendResult,
 )
-from app.services import imap_client, imap_sync, mail_parser, outgoing_mail
+from app.services import imap_client, imap_message, imap_sync, mail_parser, outgoing_mail
 from app.services.account_connection import (
     close_imap_connection,
     open_imap_connection,
@@ -382,9 +382,10 @@ async def _message_mailboxes(
         yield
 
 
-async def _fetch_raw(
+@asynccontextmanager
+async def _message_connection(
     db: AsyncSession, message: Message, mark_seen: bool = False, activity_kind: str = "message"
-) -> bytes:
+):
     account = message.account
     label = (
         f"Downloading attachment from {account.name}…"
@@ -409,38 +410,56 @@ async def _fetch_raw(
                 raise ServiceError(
                     status_code=404, detail="Message no longer exists on the mail server"
                 )
-            raw = await run_imap_call(
-                client,
-                imap_client.fetch_full_message,
-                client,
-                message.folder.imap_path,
-                message.uid,
-                mark_seen,
-                selected=True,
-            )
-            if mark_seen:
-                status = await run_imap_call(
-                    client, imap_sync.folder_status, client, message.folder.imap_path
-                )
-                worker.apply_status(message.folder, status)
+            yield client
         except imap_client.MessageNotFoundError as exc:
             raise ServiceError(status_code=404, detail=str(exc)) from exc
         except ServiceError:
             raise
         except Exception as exc:
-            logger.exception("Failed fetching message %s", message.id)
+            logger.warning("Failed fetching message %s (%s)", message.id, type(exc).__name__)
             raise ServiceError(
                 status_code=502, detail="Could not fetch message from the mail server"
             ) from exc
         finally:
             if client is not None:
                 await close_imap_connection(client)
-    return raw
 
 
 async def _fetch_and_parse(db: AsyncSession, message: Message, mark_seen: bool) -> dict:
-    raw = await _fetch_raw(db, message, mark_seen)
-    return await asyncio.to_thread(mail_parser.parse_full_message, raw)
+    selective = (
+        message.has_attachments
+        and (message.size_bytes or 0) >= imap_message.SELECTIVE_FETCH_MIN_SIZE
+    )
+    path = message.folder.imap_path
+    async with _message_connection(db, message, mark_seen) as client:
+        result = await run_imap_call(
+            client,
+            imap_message.fetch_for_display,
+            client,
+            path,
+            message.uid,
+            mark_seen,
+            selective=selective,
+        )
+        if mark_seen:
+            status = await run_imap_call(client, imap_sync.folder_status, client, path)
+            worker.apply_status(message.folder, status)
+    if isinstance(result, bytes):
+        return await asyncio.to_thread(mail_parser.parse_full_message, result)
+    return result
+
+
+async def _fetch_raw(db: AsyncSession, message: Message, *, activity_kind: str) -> bytes:
+    async with _message_connection(db, message, activity_kind=activity_kind) as client:
+        return await run_imap_call(
+            client,
+            imap_client.fetch_full_message,
+            client,
+            message.folder.imap_path,
+            message.uid,
+            False,
+            selected=True,
+        )
 
 
 async def _load_message(db: AsyncSession, message_id: int) -> Message:
@@ -481,10 +500,10 @@ async def get_attachment(message_id: int, part_index: str, db: AsyncSession):
     async with _message_mailboxes(db, message_id):
         message = await _load_message(db, message_id)
 
-        parsed = await _fetch_raw(db, message, activity_kind="attachment")
+        raw = await _fetch_raw(db, message, activity_kind="attachment")
         try:
             payload, content_type, filename = await asyncio.to_thread(
-                mail_parser.extract_attachment_bytes, parsed, part_index
+                mail_parser.extract_attachment_bytes, raw, part_index
             )
         except ValueError as exc:
             raise ServiceError(status_code=404, detail="Attachment not found") from exc

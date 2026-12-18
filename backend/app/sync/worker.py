@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from bisect import bisect_right
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from sqlalchemy import delete, func, select, update
@@ -83,9 +85,9 @@ def apply_status(folder: Folder, status: dict) -> bool:
 
 async def cache_headers(
     db: AsyncSession, folder: Folder, headers: list, *, notifications: bool = False
-) -> bool:
+) -> tuple[bool, list[Message]]:
     if not headers:
-        return False
+        return False, []
     cached = {
         m.uid: m
         for m in (
@@ -97,6 +99,7 @@ async def cache_headers(
         ).all()
     }
     changed = False
+    messages = []
     for header in headers:
         message = cached.get(header.uid)
         if message is None:
@@ -113,7 +116,9 @@ async def cache_headers(
                 **parsed,
             )
             db.add(message)
+            cached[header.uid] = message
             changed = True
+        messages.append(message)
         if notifications and folder.notification_uid is not None:
             eligible = header.uid > folder.notification_uid
             if eligible and not message.notification_eligible:
@@ -128,7 +133,7 @@ async def cache_headers(
             if getattr(message, name) != value:
                 setattr(message, name, value)
                 changed = True
-    return changed
+    return changed, messages
 
 
 async def _delete_uids(db, folder_id, uids) -> bool:
@@ -166,6 +171,34 @@ async def _apply_flags(db, folder_id, flags) -> bool:
     return changed
 
 
+async def _known_uids(db: AsyncSession, folder_id: int) -> list[int]:
+    with db.no_autoflush:
+        return list(
+            (
+                await db.scalars(
+                    select(Message.uid).where(Message.folder_id == folder_id).order_by(Message.uid)
+                )
+            ).all()
+        )
+
+
+async def _reconciliation_uids(
+    db: AsyncSession, folder: Folder, known: list[int] | None
+) -> Sequence[int]:
+    limit = SYNC_BATCH_SIZE + 1
+    if known is not None:
+        position = bisect_right(known, folder.reconcile_after_uid)
+        return known[position : position + limit] or known[:limit]
+    query = (
+        select(Message.uid).where(Message.folder_id == folder.id).order_by(Message.uid).limit(limit)
+    )
+    with db.no_autoflush:
+        uids = (await db.scalars(query.where(Message.uid > folder.reconcile_after_uid))).all()
+        if not uids and folder.reconcile_after_uid:
+            uids = (await db.scalars(query)).all()
+    return uids
+
+
 async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folder) -> bool:
     """One bounded pass. Return True when another new-mail batch is needed."""
     started = time.monotonic()
@@ -189,13 +222,15 @@ async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folde
         )
         return False
 
-    known = list(
-        (
-            await db.scalars(
-                select(Message.uid).where(Message.folder_id == folder.id).order_by(Message.uid)
-            )
-        ).all()
-    )
+    known = None
+    if not reset and (
+        folder.notification_uid is None
+        or (
+            folder.highest_modseq
+            and await run_imap_call(client, imap_sync.supports, client, "QRESYNC")
+        )
+    ):
+        known = await _known_uids(db, folder.id)
     await db.commit()
     selection = await run_imap_call(
         client,
@@ -204,7 +239,7 @@ async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folde
         folder.imap_path,
         folder.last_uidvalidity,
         folder.highest_modseq,
-        known,
+        known or [],
     )
     reset = await reset_validity(db, folder, selection.info[b"UIDVALIDITY"]) or reset
     if reset:
@@ -218,18 +253,29 @@ async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folde
 
     initial = folder.notification_uid is None
     snapshot = None
-    if initial or (
-        not selection.resynchronized
+    if (initial and known) or (
+        not initial
+        and not selection.resynchronized
         and (uidnext != folder.last_uidnext or status.get(b"MESSAGES") != previous_total)
     ):
         snapshot = sorted(await run_imap_call(client, client.search, ["ALL"]))
+        if known is None:
+            known = await _known_uids(db, folder.id)
         changed = await _delete_uids(db, folder.id, set(known) - set(snapshot)) or changed
     if initial:
         if snapshot is None:
-            snapshot = sorted(await run_imap_call(client, client.search, ["ALL"]))
-        cutoff = (selected_next - 1) if selected_next else max(snapshot, default=0)
+            candidates = await run_imap_call(
+                client,
+                imap_sync.recent_uids,
+                client,
+                selection.info.get(b"UIDNEXT"),
+                selection.info.get(b"EXISTS"),
+                SYNC_BATCH_SIZE,
+            )
+        else:
+            candidates = snapshot[-SYNC_BATCH_SIZE:]
+        cutoff = (selected_next - 1) if selected_next else max(candidates, default=0)
         folder.notification_uid = cutoff
-        candidates = snapshot[-SYNC_BATCH_SIZE:]
         target_uid = cutoff
         more = False
     else:
@@ -257,31 +303,43 @@ async def _sync_folder(client, db: AsyncSession, account: Account, folder: Folde
         headers = await run_imap_call(
             client, imap_client.fetch_headers, client, folder.imap_path, candidates, selected=True
         )
-        changed = await cache_headers(db, folder, headers, notifications=not initial) or changed
+        headers_changed, _ = await cache_headers(db, folder, headers, notifications=not initial)
+        changed = headers_changed or changed
     folder.last_seen_uid = max(folder.last_seen_uid, target_uid)
 
     if not reset and selection.resynchronized:
         changed = await _apply_flags(db, folder.id, selection.flags) or changed
         changed = await _delete_uids(db, folder.id, selection.vanished) or changed
     elif not reset and selection.mode != "basic" and selected_modseq:
+        if known is None:
+            with db.no_autoflush:
+                highest_cached_uid = (
+                    await db.scalar(
+                        select(func.max(Message.uid)).where(Message.folder_id == folder.id)
+                    )
+                    or 0
+                )
+        else:
+            highest_cached_uid = known[-1] if known else 0
         flags = await run_imap_call(
-            client, imap_sync.changed_flags, client, max(known, default=0), folder.highest_modseq
+            client, imap_sync.changed_flags, client, highest_cached_uid, folder.highest_modseq
         )
         changed = await _apply_flags(db, folder.id, flags) or changed
-    elif known:
+    elif not reset:
         # Without MODSEQ, old cached history is reconciled in bounded portions.
-        batch = [uid for uid in known if uid > folder.reconcile_after_uid][:SYNC_BATCH_SIZE]
-        if not batch:
-            batch = known[:SYNC_BATCH_SIZE]
-        flags = await run_imap_call(
-            client, imap_client.fetch_flags, client, folder.imap_path, batch, selected=True
-        )
-        changed = await _apply_flags(db, folder.id, flags) or changed
-        changed = await _delete_uids(db, folder.id, set(batch) - set(flags)) or changed
-        folder.reconcile_after_uid = batch[-1] if batch else 0
-        if batch and batch[-1] == known[-1]:
-            folder.reconcile_after_uid = 0
-            folder.last_reconciled_at = datetime.now(UTC)
+        uids = await _reconciliation_uids(db, folder, known)
+        if uids:
+            batch = uids[:SYNC_BATCH_SIZE]
+            flags = await run_imap_call(
+                client, imap_client.fetch_flags, client, folder.imap_path, batch, selected=True
+            )
+            changed = await _apply_flags(db, folder.id, flags) or changed
+            changed = await _delete_uids(db, folder.id, set(batch) - set(flags)) or changed
+            if len(uids) > SYNC_BATCH_SIZE:
+                folder.reconcile_after_uid = batch[-1]
+            else:
+                folder.reconcile_after_uid = 0
+                folder.last_reconciled_at = datetime.now(UTC)
 
     folder.last_uidnext = selected_next if not more else None
     folder.highest_modseq = selected_modseq

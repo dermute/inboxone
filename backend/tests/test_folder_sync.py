@@ -412,6 +412,36 @@ async def test_reading_any_folder_and_missing_remote_message(mail):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [2, 3])
+async def test_pagination_seeks_within_tied_dates_and_crosses_into_undated_mail(mail, limit):
+    async with mail.factory() as db:
+        folder = Folder(account_id=mail.account_id, imap_path="INBOX", is_inbox=True)
+        db.add(folder)
+        await db.flush()
+        for uid in range(1, 9):
+            db.add(Message(
+                account_id=mail.account_id, folder_id=folder.id, uid=uid, uidvalidity=1,
+                date_sent=datetime(2026, 1, 1, tzinfo=UTC) if uid <= 4 else None,
+                subject=f"Row {uid}", is_seen=uid == 8,
+            ))
+        await db.commit()
+
+    params = {"folder_id": folder.id, "limit": limit, "unread_only": True}
+    subjects = []
+    for _ in range(4):
+        response = await mail.client.get("/api/messages", params=params)
+        response.raise_for_status()
+        page = response.json()
+        subjects.extend(item["subject"] for item in page["items"])
+        if not page["next_cursor"]:
+            break
+        assert len(page["items"]) == limit
+        params["cursor"] = page["next_cursor"]
+    assert not page["next_cursor"]
+    assert subjects == [f"Row {uid}" for uid in (4, 3, 2, 1, 7, 6, 5)]
+
+
+@pytest.mark.asyncio
 async def test_pagination_includes_messages_without_date(mail):
     await worker.sync_account(mail.account_id)
     async with mail.factory() as db:

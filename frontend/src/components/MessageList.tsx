@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { MessageSummary } from "../api/types";
 import { MenuIcon } from "./icons";
@@ -59,10 +59,10 @@ export default function MessageList({
   onSearchQueryChange: (query: string) => void;
   unreadOnly: boolean;
   onUnreadOnlyChange: (enabled: boolean) => void;
-  onMarkRead: (id: number, seen: boolean) => void;
+  onMarkRead: (message: MessageSummary, seen: boolean) => void;
   onMarkAllRead: () => void;
   markAllPending: boolean;
-  onDelete: (id: number) => void;
+  onDelete: (message: MessageSummary) => void;
   onOpenRail: (trigger: HTMLButtonElement) => void;
 }) {
   const scrollRef = useRef<HTMLUListElement>(null);
@@ -90,24 +90,29 @@ export default function MessageList({
 
   const preferredId = focusedRow?.scope === scopeKey ? focusedRow.id : selectedId;
   const tabbableId = messages.some((m) => m.id === preferredId) ? preferredId : messages[0]?.id;
+  const today = new Date().toDateString();
+  const handleRowFocus = useCallback((id: number) => {
+    setFocusedRow((previous) =>
+      previous?.scope === scopeKey && previous.id === id ? previous : { scope: scopeKey, id });
+  }, [scopeKey]);
 
   function handleListKeyDown(e: React.KeyboardEvent<HTMLUListElement>) {
     const active = document.activeElement;
     if (!(active instanceof HTMLElement)) return;
 
     if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
-      const rows = Array.from(e.currentTarget.querySelectorAll<HTMLElement>("[data-msg-row]"));
-      if (rows.length === 0) return;
-      const currentIndex = rows.findIndex((r) => r.closest("li") === active.closest("li"));
-      let next: number;
-      if (e.key === "Home") next = 0;
-      else if (e.key === "End") next = rows.length - 1;
-      else if (currentIndex === -1) next = 0;
-      else if (e.key === "ArrowDown") next = Math.min(currentIndex + 1, rows.length - 1);
-      else next = Math.max(currentIndex - 1, 0);
+      const { firstElementChild, lastElementChild } = e.currentTarget;
+      const row = active.closest("li");
+      let next = firstElementChild;
+      if (e.key === "End") next = lastElementChild?.previousElementSibling ?? null;
+      else if (row && e.key === "ArrowDown") next = row.nextElementSibling;
+      else if (row && e.key === "ArrowUp") next = row.previousElementSibling;
+      const button = next?.querySelector<HTMLElement>("[data-msg-row]") ??
+        row?.querySelector<HTMLElement>("[data-msg-row]");
+      if (!button) return;
       e.preventDefault();
-      rows[next].focus();
-      rows[next].scrollIntoView({ block: "nearest" });
+      button.focus();
+      button.scrollIntoView({ block: "nearest" });
     } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
       // Move between the controls of the focused row (mark-read, open, delete).
       const row = active.closest("li");
@@ -223,14 +228,14 @@ export default function MessageList({
             <MessageListItem
               key={m.id}
               message={m}
+              today={today}
               showAccount={showAccount}
-              onFocus={() => setFocusedRow((previous) =>
-                previous?.scope === scopeKey && previous.id === m.id ? previous : { scope: scopeKey, id: m.id })}
+              onFocus={handleRowFocus}
               selected={m.id === selectedId}
               tabbable={m.id === tabbableId}
-              onClick={() => onSelect(m.id)}
-              onMarkRead={(seen) => onMarkRead(m.id, seen)}
-              onDelete={() => onDelete(m.id)}
+              onClick={onSelect}
+              onMarkRead={onMarkRead}
+              onDelete={onDelete}
             />
           ))}
           <li ref={sentinelRef} aria-hidden="true" className="h-4" />

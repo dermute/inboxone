@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "test": "node --test scripts/mail-state.test.mjs scripts/compose-recipients.test.mjs",
     "typecheck": "tsc --noEmit",
-    "test:browser": "node scripts/verify-live-sync.cjs"
+    "test:browser": "node scripts/verify-live-sync.cjs",
+    "benchmark:mailbox": "node scripts/benchmark-mailbox.cjs"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "*",

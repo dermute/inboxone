@@ -1,17 +1,22 @@
+import { memo } from "react";
+
 import type { MessageSummary } from "../api/types";
 import { MailIcon, MailOpenIcon, PaperclipIcon, TrashIcon } from "./icons";
 
-function formatDate(iso: string | null): string {
+const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+
+function formatDate(iso: string | null, today: string): string {
   if (!iso) return "";
   const date = new Date(iso);
-  const now = new Date();
-  const sameDay = date.toDateString() === now.toDateString();
-  if (sameDay) return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  return date.toLocaleDateString([], { month: "short", day: "numeric" });
+  if (Number.isNaN(date.getTime())) return "Invalid Date";
+  const sameDay = date.toDateString() === today;
+  return (sameDay ? timeFormat : dateFormat).format(date);
 }
 
-export default function MessageListItem({
+export default memo(function MessageListItem({
   message,
+  today,
   showAccount,
   onFocus,
   selected,
@@ -21,25 +26,26 @@ export default function MessageListItem({
   onDelete,
 }: {
   message: MessageSummary;
+  today: string;
   showAccount: boolean;
-  onFocus: () => void;
+  onFocus: (id: number) => void;
   selected: boolean;
   /* Roving tabindex: exactly one row button in the list is in the tab order;
      the rest are reached with arrow keys (handled by MessageList). */
   tabbable: boolean;
-  onClick: () => void;
-  onMarkRead: (seen: boolean) => void;
-  onDelete: () => void;
+  onClick: (id: number) => void;
+  onMarkRead: (message: MessageSummary, seen: boolean) => void;
+  onDelete: (message: MessageSummary) => void;
 }) {
   return (
     <li
-      onFocus={onFocus}
+      onFocus={() => onFocus(message.id)}
       className={`message-row group flex items-start gap-1 border-l-[3px] px-2 ${
         selected ? "border-indigo-600 bg-[var(--ui-selected)] dark:border-indigo-400" : "border-transparent glass-hover"
       }`}
     >
       <button
-        onClick={() => onMarkRead(!message.is_seen)}
+        onClick={() => onMarkRead(message, !message.is_seen)}
         tabIndex={-1}
         title={message.is_seen ? "Mark as unread" : "Mark as read"}
         aria-label={message.is_seen ? "Mark as unread" : "Mark as read"}
@@ -48,11 +54,11 @@ export default function MessageListItem({
         {message.is_seen ? <MailIcon /> : <MailOpenIcon />}
       </button>
       <button
-        onClick={onClick}
+        onClick={() => onClick(message.id)}
         onKeyDown={(e) => {
           if (e.key === "Delete") {
             e.preventDefault();
-            onDelete();
+            onDelete(message);
           }
         }}
         data-msg-row={message.id}
@@ -74,7 +80,7 @@ export default function MessageListItem({
               {message.from_name || message.from_addr || "(unknown sender)"}
             </span>
             <span className="shrink-0 text-xs text-gray-600 dark:text-gray-300">
-              {formatDate(message.date_sent)}
+              {formatDate(message.date_sent, today)}
             </span>
           </span>
           <span
@@ -99,7 +105,7 @@ export default function MessageListItem({
         </span>
       )}
       <button
-        onClick={onDelete}
+        onClick={() => onDelete(message)}
         tabIndex={-1}
         title="Delete"
         aria-label="Delete message"
@@ -109,4 +115,4 @@ export default function MessageListItem({
       </button>
     </li>
   );
-}
+});

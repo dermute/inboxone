@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.routing import APIRoute
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select, tuple_
 from sqlalchemy.orm import selectinload
 
 from app.core.security import require_session
@@ -93,22 +93,24 @@ async def list_messages(
     if search and (term := search.strip()):
         query = query.where(envelope_matches(term))
 
+    query = query.order_by(Message.date_sent.desc(), Message.id.desc())
+    page = query
+    cursor_date = None
     if cursor:
         cursor_date, cursor_id = _decode_cursor(cursor)
         if cursor_date is None:
-            query = query.where(Message.date_sent.is_(None), Message.id < cursor_id)
+            page = query.where(Message.date_sent.is_(None), Message.id < cursor_id)
         else:
-            query = query.where(
-                or_(
-                    Message.date_sent < cursor_date,
-                    Message.date_sent.is_(None),
-                    and_(Message.date_sent == cursor_date, Message.id < cursor_id),
-                )
-            )
+            # Seek directly into the date/id index. An OR for undated messages
+            # here would make SQLite scan from the beginning of the folder.
+            page = query.where(tuple_(Message.date_sent, Message.id) < (cursor_date, cursor_id))
 
-    query = query.order_by(Message.date_sent.desc(), Message.id.desc()).limit(limit + 1)
-    result = await db.execute(query)
-    rows = list(result.scalars().all())
+    rows = list(await db.scalars(page.limit(limit + 1)))
+    if cursor_date is not None and len(rows) <= limit:
+        # Row comparisons exclude NULL dates, which sort last. Include the
+        # lookahead row even if the dated portion exactly filled this page.
+        undated = query.where(Message.date_sent.is_(None)).limit(limit + 1 - len(rows))
+        rows.extend(await db.scalars(undated))
 
     has_more = len(rows) > limit
     rows = rows[:limit]

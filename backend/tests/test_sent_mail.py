@@ -348,7 +348,7 @@ def test_missing_sent_folder_is_created_in_personal_namespace(prefix):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("filename", ["請求書.pdf", None, 'a "file"; 100%#.pdf'])
-async def test_download_preserves_attachment(api, monkeypatch, filename):
+async def test_download_preserves_attachment(api, mailbox, monkeypatch, filename):
     from email.message import EmailMessage
     from urllib.parse import quote
 
@@ -358,9 +358,13 @@ async def test_download_preserves_attachment(api, monkeypatch, filename):
     mime.set_content("See attachment")
     data = b"\0\xff\x01\r\n"
     mime.add_attachment(data, maintype="application", subtype="pdf", filename=filename)
-    monkeypatch.setattr(mailbox_messages, "_fetch_raw", AsyncMock(return_value=mime.as_bytes()))
+    monkeypatch.setattr(mailbox_messages, "open_imap_connection", mailbox.connect)
+    mailbox.client.select_folder.return_value = {b"UIDVALIDITY": api.original.uidvalidity}
+    mailbox.client.fetch.return_value = {api.original.uid: {b"BODY[]": mime.as_bytes()}}
     path = f"/api/messages/{api.original.id}"
-    detail = (await api.client.get(path, params={"mark_seen": "false"})).json()
+    opened = await api.client.get(path, params={"mark_seen": "false"})
+    opened.raise_for_status()
+    detail = opened.json()
     assert detail["reply_to"] == ["other@example.test"]
     (attachment,) = detail["attachments"]
     assert attachment["filename"] == filename

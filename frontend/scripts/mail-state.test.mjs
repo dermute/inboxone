@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyCountActions, projectAccounts, projectMessages, selectVisibleMessages } from "../src/store/mailProjection.ts";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { limitBodyCache } from "../src/api/bodyCache.ts";
+import { mailKeys } from "../src/api/mailKeys.ts";
 
 const first = { id: 1, account_id: 1, folder_id: 10, is_seen: false };
 const second = { id: 2, account_id: 2, folder_id: 20, is_seen: false };
@@ -61,4 +64,31 @@ test("visible unread rows are unique and limited to the active folder scope", ()
     queue,
   );
   assert.deepEqual(rows.map(({ id, is_seen }) => [id, is_seen]), [[3, false], [1, false]]);
+});
+
+test("rapid reading bounds inactive bodies without evicting open mail or summaries", () => {
+  const client = new QueryClient();
+  limitBodyCache(client.getQueryCache());
+  const key = mailKeys.detail;
+  const observer = new QueryObserver(client, { queryKey: key(1), enabled: false });
+  const close = observer.subscribe(() => {});
+  client.setQueryData(key(1), { text_body: "a".repeat(9 * 1024 * 1024) });
+  client.setQueryData(mailKeys.local({}, ""), { pages: [] });
+  for (let id = 2; id <= 101; id++) {
+    client.setQueryData(key(id), { html_body: "x".repeat(512 * 1024) });
+  }
+  assert.equal(client.getQueryCache().getAll().length, 18);
+  assert.ok(client.getQueryData(key(1)));
+  assert.ok(client.getQueryData(key(101)));
+  assert.ok(client.getQueryData(mailKeys.local({}, "")));
+  close();
+  assert.equal(client.getQueryData(key(1)), undefined);
+  const removed = new QueryObserver(client, { queryKey: key(101), enabled: false });
+  const unmount = removed.subscribe(() => {});
+  client.clear();
+  unmount();
+  for (let id = 1; id <= 51; id++) client.setQueryData(key(id), { text_body: "hello" });
+  assert.equal(client.getQueryCache().getAll().length, 50);
+  assert.equal(client.getQueryData(key(1)), undefined);
+  client.clear();
 });

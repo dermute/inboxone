@@ -75,32 +75,46 @@ def _reply_addresses(msg: Message) -> list[str]:
 
 def parse_full_message(raw: bytes) -> dict:
     msg = BytesParser(policy=default_policy).parsebytes(raw)
-    header = parse_header_block(raw)
-    header["reply_to"] = _reply_addresses(msg)
+    return parse_message_parts(msg, raw)
 
-    text_body = None
-    html_body = None
-    body_part = msg.get_body(preferencelist=("plain",))
-    if body_part is not None:
-        text_body = body_part.get_content()
-    html_part = msg.get_body(preferencelist=("html",))
-    if html_part is not None:
-        html_body = html_part.get_content()
+
+def body_parts(msg: EmailMessage) -> dict[str, EmailMessage | None]:
+    return {
+        "text_body": msg.get_body(preferencelist=("plain",)),
+        "html_body": msg.get_body(preferencelist=("html",)),
+    }
+
+
+def parse_message_parts(
+    msg: EmailMessage,
+    header_bytes: bytes,
+    attachment_sizes: dict[int, int | None] | None = None,
+) -> dict:
+    header = parse_header_block(header_bytes)
+    header["reply_to"] = _reply_addresses(msg)
+    bodies = {
+        key: part.get_content() if part is not None else None
+        for key, part in body_parts(msg).items()
+    }
 
     attachments = []
     for index, part in _iter_attachment_parts(msg):
-        payload = part.get_payload(decode=True) or b""
+        size = (
+            len(part.get_payload(decode=True) or b"")
+            if attachment_sizes is None
+            else attachment_sizes[id(part)]
+        )
         attachments.append(
             {
                 "part_index": str(index),
                 "filename": part.get_filename(),
                 "content_type": part.get_content_type(),
-                "size": len(payload),
+                "size": size,
                 "content_id": part.get("Content-ID"),
             }
         )
 
-    return {**header, "text_body": text_body, "html_body": html_body, "attachments": attachments}
+    return {**header, **bodies, "attachments": attachments}
 
 
 def extract_attachment_bytes(raw: bytes, part_index: str) -> tuple[bytes, str, str | None]:

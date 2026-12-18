@@ -8,6 +8,7 @@ expand server UID ranges: VANISHED can describe an arbitrarily large range.
 from __future__ import annotations
 
 import re
+from array import array
 from dataclasses import dataclass, field
 
 from imapclient import IMAPClient
@@ -220,7 +221,27 @@ def folder_statuses(client, paths: list[str]) -> dict[str, dict]:
     return result
 
 
-def matching_uids(client, search: str = "", unread: bool = False) -> list[int]:
+def recent_uids(client, uidnext: int | None, exists: int | None, count: int) -> list[int]:
+    if uidnext is not None and uidnext > 1:
+        # UID gaps are allowed. Try a small tail window, then use a full
+        # snapshot if it cannot establish the latest batch.
+        first = max(1, uidnext - count * 2)
+        try:
+            result = sorted(
+                uid
+                for uid in client.search(["UID", f"{first}:{uidnext - 1}"])
+                if first <= uid < uidnext
+            )
+            if len(result) >= count or len(result) == exists:
+                return result[-count:]
+        except IMAPClientAbortError:
+            raise
+        except IMAPClientError:
+            pass
+    return sorted(client.search(["ALL"]))[-count:]
+
+
+def matching_uids(client, search: str = "", unread: bool = False) -> array:
     criteria: list = ["UNSEEN"] if unread else ["ALL"]
     if search:
         # Structured criteria let IMAPClient quote user input and use literals.
@@ -231,7 +252,7 @@ def matching_uids(client, search: str = "", unread: bool = False) -> list[int]:
         ]
     if supports(client, "SORT"):
         try:
-            return list(client.sort(["REVERSE", "DATE"], criteria, charset="UTF-8"))
+            return array("I", client.sort(["REVERSE", "DATE"], criteria, charset="UTF-8"))
         except IMAPClientAbortError:
             raise
         except IMAPClientError:
@@ -245,4 +266,7 @@ def matching_uids(client, search: str = "", unread: bool = False) -> list[int]:
         if not search.isascii():
             raise
         result = client.search(criteria)
-    return sorted(result, reverse=True)
+    result.sort(reverse=True)
+    # IMAP UIDs are unsigned 32-bit integers. Pack the retained search snapshot
+    # once in the worker thread and keep provider ordering.
+    return array("I", result)

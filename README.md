@@ -282,7 +282,20 @@ a separate live UID cursor. Browsing and searching fetch headers in pages of 50;
 older history does not have to finish importing before the app can be used. Already
 cached history is retained. Message bodies and attachments require an online
 connection; bodies are reused in browser memory after opening and are never stored
-in the database. Reopening a cached body still marks its message read.
+in the database. Reopening a cached body still marks its message read. The browser
+retains up to 50 inactive messages for up to five minutes, with a combined limit
+of 8,388,608 UTF-16 code units across their text and HTML bodies. Messages in use
+stay available. Reopening an evicted message requires a connection.
+
+For messages of at least 1 MiB flagged as multipart/mixed, the reader asks IMAP
+for the message structure, MIME headers and displayable text parts. It falls
+back to fetching the full message if selective retrieval is unsupported or the
+structure cannot be interpreted safely. Attachment sizes are hidden when the
+decoded size is unknown. Downloading an attachment still retrieves the full
+message from the provider.
+
+The browser loads the Settings and composer code on first use. This reduces the
+initial inbox download and can add a short wait the first time you open either.
 
 Servers advertising QRESYNC receive a resynchronizing EXAMINE with the saved
 UIDVALIDITY, modification sequence, and a compact set of known UIDs. Changed flags
@@ -378,6 +391,9 @@ directory to save screenshots for visual review.
 CI runs these checks on pull requests, pushes to main and weekly. The image
 build pulls current base images and bypasses the build cache. Only successful
 pushes to main publish the tested image to GHCR as `latest`.
+
+See [Performance measurements](PERFORMANCE.md) for the synthetic benchmarks,
+their limitations and the before-and-after results for Phase 4.
 
 ## Known limitations / roadmap
 

@@ -66,6 +66,54 @@ async def test_old_uncached_mail_is_searchable_and_never_notifies(mail):
 
 
 @pytest.mark.asyncio
+async def test_bootstrap_limits_uid_search_and_preserves_sparse_fallback(mail):
+    largest_uid = 2**32 - 1
+    mail.mailbox.folders = {
+        "INBOX": {uid: () for uid in range(1, 1001)},
+        "Archive": {**dict.fromkeys(range(1, 251), ()), largest_uid: ()},
+    }
+
+    await worker.sync_account(mail.account_id)
+    found = await folders(mail)
+    assert mail.mailbox.searches == [
+        ("Archive", ["UID", f"{largest_uid - 399}:{largest_uid}"]),
+        ("Archive", ["ALL"]),
+        ("INBOX", ["UID", "601:1000"]),
+    ]
+    assert mail.mailbox.header_batches == [
+        [*range(52, 251), largest_uid],
+        list(range(801, 1001)),
+    ]
+
+    result = await page(mail, await start(mail, folder_id=found["Archive"]["id"]))
+    assert any(item["subject"] == f"Mail {largest_uid}" for item in result["items"])
+
+
+@pytest.mark.asyncio
+async def test_basic_flag_reconciliation_advances_through_cached_history(mail):
+    mail.mailbox.folders = {"INBOX": dict.fromkeys([1, *range(201, 401)], ())}
+    await worker.sync_account(mail.account_id)
+    folder_id = (await folders(mail))["INBOX"]["id"]
+    await page(mail, await start(mail, folder_id=folder_id, search="Mail 1"))
+
+    mail.mailbox.fetches.clear()
+    mail.mailbox.searches.clear()
+    mail.mailbox.folders["INBOX"][400] = (b"\\Seen",)
+    await worker.sync_account(mail.account_id, {folder_id}, False)
+    await worker.sync_account(mail.account_id, {folder_id}, False)
+    assert mail.mailbox.searches == []
+    assert mail.mailbox.fetches == [
+        ("INBOX", [1, *range(201, 400)], ["FLAGS"]),
+        ("INBOX", [400], ["FLAGS"]),
+    ]
+    async with mail.factory() as db:
+        folder = await db.get(Folder, folder_id)
+        assert folder.reconcile_after_uid == 0
+        assert folder.last_reconciled_at is not None
+        assert await db.scalar(select(Message.is_seen).where(Message.uid == 400))
+
+
+@pytest.mark.asyncio
 async def test_all_folders_search_is_explicit_and_does_not_import_unmatched_history(mail):
     mail.mailbox.folders = {"INBOX": {1: ()}, "Archive": {uid: () for uid in range(1, 1001)}}
     await worker.sync_account(mail.account_id, set(), True)  # discovery and counts only

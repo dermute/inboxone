@@ -1,12 +1,12 @@
 import { onlineManager, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import * as Dialog from "@radix-ui/react-dialog";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 
 import { useProjectedAccounts } from "../api/useAccounts";
 import { mailKeys } from "../api/mailKeys";
 import { api } from "../api/client";
 import { cachedMessageSummary, useMessages } from "../api/useMessages";
-import type { MessageDetail, MessageListPage } from "../api/types";
+import type { MessageDetail, MessageListPage, MessageSummary } from "../api/types";
 import AccountFilterRail from "../components/AccountFilterRail";
 import PaneResizer from "../components/PaneResizer";
 import { paneBounds, useLayoutStore } from "../store/layoutStore";
@@ -137,14 +137,17 @@ export default function InboxPage() {
     }
   }, [projectedAccounts, selectedFolderId, setSelectedFolderId, setSelectedMessageId]);
 
-  function handleDelete(messageOrId: MessageDetail | number) {
-    const id = typeof messageOrId === "number" ? messageOrId : messageOrId.id;
-    const message = cachedMessageSummary(cache, id) ??
-      (typeof messageOrId === "number" ? messages.find((item) => item.id === id) : messageOrId);
-    if (!message) return;
-    enqueueDelete(message);
-    if (selectedMessageId === id) setSelectedMessageId(null);
-  }
+  const handleDelete = useCallback((message: MessageDetail | MessageSummary) => {
+    enqueueDelete(cachedMessageSummary(cache, message.id) ?? message);
+    if (useUiStore.getState().selectedMessageId === message.id) setSelectedMessageId(null);
+  }, [cache, setSelectedMessageId]);
+
+  const handleMarkRead = useCallback((message: MessageSummary, seen: boolean) => {
+    enqueueSeen(cachedMessageSummary(cache, message.id) ?? message, seen);
+  }, [cache]);
+
+  const { fetchNextPage } = messagesQuery;
+  const handleLoadMore = useCallback(() => { void fetchNextPage(); }, [fetchNextPage]);
 
   const rail = (
     <AccountFilterRail
@@ -194,7 +197,7 @@ export default function InboxPage() {
           offline={!online}
           selectedId={selectedMessageId}
           onSelect={setSelectedMessageId}
-          onLoadMore={() => messagesQuery.fetchNextPage()}
+          onLoadMore={handleLoadMore}
           hasMore={!!messagesQuery.hasNextPage && !messagesQuery.isFetching}
           isLoading={messagesQuery.isLoading}
           checking={messagesQuery.checking}
@@ -217,10 +220,7 @@ export default function InboxPage() {
             setUnreadOnly(enabled);
             setSelectedMessageId(null);
           }}
-          onMarkRead={(id, seen) => {
-            const message = cachedMessageSummary(cache, id) ?? messages.find((item) => item.id === id);
-            if (message) enqueueSeen(message, seen);
-          }}
+          onMarkRead={handleMarkRead}
           onMarkAllRead={() => { if (!searching) enqueueMarkAll(markAllTargets); }}
           markAllPending={markAllPending(queue, selectedAccountId, selectedFolderId)}
           onDelete={handleDelete}
