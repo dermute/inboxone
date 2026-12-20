@@ -34,7 +34,7 @@ Set `APP_PASSWORD` in `.env` and replace `SECRET_KEY` and `ENCRYPTION_KEY` with 
 docker compose up -d
 ```
 
-Open [localhost:8000](http://localhost:8000), sign in with `APP_PASSWORD`, and add an account in **Settings → Accounts**. Compose defaults to `latest`. To pin 1.0.0, set `image: ghcr.io/dermute/inboxone:1.0.0` in `docker-compose.yml` before pulling the image.
+Open [localhost:8000](http://localhost:8000), sign in with `APP_PASSWORD`, and add an account in **Settings → Accounts**. Compose defaults to `latest`. To pin 1.1.0, set `image: ghcr.io/dermute/inboxone:1.1.0` in `docker-compose.yml` before pulling the image.
 
 > inboxone is a single-user app for private or local-network use. For remote access, use a trusted VPN or a reverse proxy with independent authentication.
 

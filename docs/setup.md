@@ -1,6 +1,6 @@
 # Set up inboxone
 
-Use the [Docker Compose quick start](../README.md#quick-start) to start the application. By default the service listens on port 8000, stores its database under `./data`, and uses `ghcr.io/dermute/inboxone:latest`. To run a specific release, put its version in the Compose image tag, for example `ghcr.io/dermute/inboxone:1.0.0`.
+Use the [Docker Compose quick start](../README.md#quick-start) to start the application. By default the service listens on port 8000, stores its database under `./data`, and uses `ghcr.io/dermute/inboxone:latest`. To run a specific release, put its version in the Compose image tag, for example `ghcr.io/dermute/inboxone:1.1.0`.
 
 For access only from the host, change the Compose port mapping to `"127.0.0.1:8000:8000"`. Keep the service on a private network. For remote access, use a trusted VPN or a reverse proxy with independent authentication. Configure proxies to keep `/api/sync/events` open with buffering and caching disabled so live updates reach the browser.
 
