@@ -244,11 +244,16 @@ const server = http.createServer(async (req, res) => {
     if (id === 80 || id === 81) Object.assign(body, {
       reply_to: id === 80 ? ["reply@example.test"] : [],
       from_name: '<img src="https://tracker.invalid/name">',
-      html_body: `<style>@import "https://tracker.invalid/css";</style>
+      html_body: `<html><head><style>@import "https://tracker.invalid/css";
+          .cta { display: inline-block; background: #123456; border-radius: 6px; }
+          @media (min-width: 1px) { .cta { color: white; } }
+        </style></head><body style="margin: 0">
         <p style="background:url(https://tracker.invalid/background)">Readable content</p>
-        <a href="https://example.test/">Website</a><a href="javascript:void(0)">Bad</a>
+        <table cellpadding="8" cellspacing="0"><tr><td colspan="2" bgcolor="#abcdef">
+          <a class="cta" style="padding: 10px 20px" href="https://example.test/">Website</a>
+        </td></tr></table><a href="javascript:void(0)">Bad</a>
         <img src="https://tracker.invalid/${id}" srcset="https://tracker.invalid/set">
-        <iframe src="https://tracker.invalid/frame"></iframe>`,
+        <iframe src="https://tracker.invalid/frame"></iframe></body></html>`,
     });
   } else if (url.pathname.endsWith("/attachments/1")) { res.end("attachment"); return; }
   else if (/\/(reply|forward)$/.test(url.pathname)) body = submission;
@@ -291,6 +296,13 @@ async function checkMailPrivacy(page) {
   await frame.getByText("Readable content").waitFor();
   assert.equal(await frame.locator("a").first().getAttribute("rel"), "noopener noreferrer");
   assert.equal(await frame.locator("a[href]").count(), 1);
+  assert.equal(await frame.locator("body").evaluate(body => getComputedStyle(body).marginTop), "0px");
+  assert.equal(await frame.locator("td").getAttribute("colspan"), "2");
+  assert.deepEqual(await frame.locator("td").evaluate(cell => {
+    const link = getComputedStyle(cell.querySelector("a"));
+    return [getComputedStyle(cell).paddingTop, getComputedStyle(cell).backgroundColor,
+      link.display, link.backgroundColor, link.borderRadius, link.paddingLeft, link.color];
+  }), ["8px", "rgb(171, 205, 239)", "inline-block", "rgb(18, 52, 86)", "6px", "20px", "rgb(255, 255, 255)"]);
   await button("Reply").click();
   await button("Remove reply@example.test").waitFor();
   assert.match(await page.locator(".ProseMirror").innerText(), /<img src/);

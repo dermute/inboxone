@@ -52,7 +52,7 @@ export default function MessageReadingPane({
 
   const [images, setImages] = useState(false);
   const [confirmForward, setConfirmForward] = useState(false);
-  const body = useMemo(() => detail && messageBody(detail, images), [detail, images]);
+  const body = useMemo(() => detail && messageBody(detail, { images }), [detail, images]);
   const plainText = !detail?.html_body;
   const bodyDocument = useMemo(() => body && readingDocument(body.html, images, plainText), [body, images, plainText]);
   const backRef = useRef<HTMLButtonElement>(null);

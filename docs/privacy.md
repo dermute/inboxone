@@ -4,7 +4,7 @@ inboxone runs on your server and communicates directly with your mail providers.
 
 Opening a message or downloading an attachment fetches it from the mail provider. inboxone does not persist bodies or attachments to disk. The browser can reuse recently opened bodies from memory during the session. An attachment you download is saved by your browser as usual.
 
-The sandboxed message reader strips sender styles and embedded content. **Load external images** permits image requests for the open message until you switch away. Image hosts can see your IP address and may track opens. HTTP and HTTPS links open in a separate tab without a referrer. Replies and forwards omit remote images.
+The sandboxed message reader preserves common layout and text styles while blocking scripts, embedded documents, external stylesheets and CSS images. **Load external images** permits image requests for the open message until you switch away. Image hosts can see your IP address and may track opens. HTTP and HTTPS links open in a separate tab without a referrer. Replies and forwards omit remote images and sender styles.
 
 The web UI uses one app-wide password. Run the application for a single user on a private network. For remote access, use a trusted VPN or a reverse proxy with independent authentication. Optional MCP clients have separate bearer access and may store or process any mail you share with them. Review the [MCP guide](mcp.md) before connecting one.
 
