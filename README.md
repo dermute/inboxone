@@ -2,7 +2,7 @@
 
 One inbox for all your email accounts.
 
-![inboxone in dark mode with three color-coded accounts, a unified message list, and an open email](brag.jpg)
+![inboxone in dark mode with three color-coded accounts, a unified message list, and an open email](demo.jpg)
 
 - Combine IMAP/SMTP and Outlook.com accounts in one color-coded inbox.
 - Self-host everything in a single Docker container.
@@ -11,9 +11,9 @@ One inbox for all your email accounts.
 - Read and reply on desktop, tablet, and mobile.
 - Let AI assistants read mail through optional MCP access, with sending separately enabled.
 
-## See it in action (21 seconds)
+## See it in action (25 seconds)
 
-https://github.com/user-attachments/assets/1f8aef85-91ee-4d06-be6a-e3100b220d88
+https://github.com/user-attachments/assets/bdcae991-7438-467e-9712-c3898483b930
 
 ## Quick start
 
